@@ -1,0 +1,757 @@
+"""Spillable RAM-First Arrow IPC store with LZ4 disk overflow and Windows-safe handles.
+
+Architecture:
+- Within the configured byte budget (`"auto"` / `"turbo"` on workstations & Amazon WorkSpaces),
+  newly written 65,536-row `RecordBatch` streams stay purely in RAM (`0` disk writes in `%TEMP%`).
+- When total cached/buffered bytes exceed `_cache_budget_bytes` (e.g. `"eco"` mode on 8 GB laptops
+  or multi-GB overflow), `TempStore` automatically spills the oldest in-memory streams (or the
+  active stream itself) to disk using `pa.ipc.IpcWriteOptions(compression="lz4")`.
+- Disk readers always use managed `pa.OSFile` handles (never `mmap`) so Windows never raises
+  `PermissionError: [WinError 32]` during Undo garbage collection.
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from pathlib import Path
+
+import psutil
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+
+from csv_editor.engine.types import MemoryMode, MemoryStatus
+
+_SESSION_DIR_RE = re.compile(r"^csv_editor_(\d+)_[0-9a-fA-F]+$")
+STALE_SESSION_MIN_AGE_SECONDS: float = 24 * 3600.0
+ECO_CACHE_BUDGET_BYTES: int = 128 * 1024 * 1024
+MIN_CACHE_BUDGET_BYTES: int = 1 * 1024 * 1024
+_PROC_HANDLE = psutil.Process(os.getpid())
+
+
+def _lz4_ipc_write_options() -> pa_ipc.IpcWriteOptions:
+    """Return LZ4-compressed IPC write options (graceful fallback if codec unavailable)."""
+    if pa.Codec.is_available("lz4_frame"):
+        return pa_ipc.IpcWriteOptions(compression="lz4")
+    return pa_ipc.IpcWriteOptions(compression=None)
+
+
+def compute_cache_budget_bytes(
+    mode: MemoryMode,
+    custom_budget_mb: int | None = None,
+) -> int:
+    """Calculate the byte budget for the RAM-First store and LRU block cache."""
+    if mode == "eco":
+        if custom_budget_mb is not None and custom_budget_mb > 0:
+            return min(ECO_CACHE_BUDGET_BYTES, custom_budget_mb * 1024 * 1024)
+        return ECO_CACHE_BUDGET_BYTES
+
+    try:
+        avail = int(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        avail = 2 * 1024 * 1024 * 1024
+
+    if mode == "turbo":
+        if custom_budget_mb is not None and custom_budget_mb > 0:
+            return max(MIN_CACHE_BUDGET_BYTES, custom_budget_mb * 1024 * 1024)
+        return max(ECO_CACHE_BUDGET_BYTES, int(avail * 0.70))
+
+    # "auto": 50% of currently available RAM, at least 128 MB, capped at 75% of available
+    target = int(avail * 0.50)
+    capped = int(avail * 0.75)
+    return max(ECO_CACHE_BUDGET_BYTES, min(target, capped))
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if process `pid` currently exists (uses `psutil` when available)."""
+    if pid <= 0:
+        return False
+    try:
+        return bool(psutil.pid_exists(pid))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def cleanup_stale_sessions(
+    temp_root: Path | None = None,
+    min_age_seconds: float = STALE_SESSION_MIN_AGE_SECONDS,
+) -> list[Path]:
+    """Remove orphaned `csv_editor_<dead_pid>_*` session directories left by crashes."""
+    base_root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    if not base_root.exists():
+        return []
+
+    now = time.time()
+    current_pid = os.getpid()
+    removed: list[Path] = []
+
+    try:
+        entries = list(base_root.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        match = _SESSION_DIR_RE.match(entry.name)
+        if match is None:
+            continue
+        pid = int(match.group(1))
+        if pid == current_pid or _pid_is_alive(pid):
+            continue
+        if min_age_seconds > 0:
+            try:
+                age = now - entry.stat().st_mtime
+            except OSError:
+                continue
+            if age < min_age_seconds:
+                continue
+        shutil.rmtree(entry, ignore_errors=True)
+        if not entry.exists():
+            removed.append(entry.resolve())
+
+    return removed
+
+
+class ManagedIpcReader:
+    """Unified RecordBatch reader serving transparently from RAM or OSFile-backed Arrow IPC."""
+
+    __slots__ = ("_schema", "_ram_batches", "_ipc_reader")
+
+    def __init__(
+        self,
+        schema: pa.Schema,
+        ram_batches: tuple[pa.RecordBatch, ...] | None = None,
+        ipc_reader: pa_ipc.RecordBatchFileReader | None = None,
+    ) -> None:
+        self._schema = schema
+        self._ram_batches = ram_batches
+        self._ipc_reader = ipc_reader
+
+    @property
+    def schema(self) -> pa.Schema:
+        return self._schema
+
+    @property
+    def num_record_batches(self) -> int:
+        if self._ram_batches is not None:
+            return len(self._ram_batches)
+        assert self._ipc_reader is not None
+        return int(self._ipc_reader.num_record_batches)
+
+    def get_batch(self, idx: int) -> pa.RecordBatch:
+        if self._ram_batches is not None:
+            return self._ram_batches[idx]
+        assert self._ipc_reader is not None
+        return self._ipc_reader.get_batch(idx)
+
+
+class ManagedIpcWriter:
+    """Write-back Arrow RecordBatch writer: buffers in RAM up to budget, else spills via LZ4."""
+
+    def __init__(self, store: TempStore, resolved_path: Path, schema: pa.Schema) -> None:
+        self._store = store
+        self._path = resolved_path
+        self._schema = schema
+        self._ram_batches: list[pa.RecordBatch] = []
+        self._reserved_bytes: int = 0
+        self._out_file: pa.OSFile | None = None
+        self._ipc_writer: pa_ipc.RecordBatchFileWriter | None = None
+        self._closed = False
+        self._aborted = False
+
+    def _switch_to_disk_spill(self) -> None:
+        """Open physical LZ4 IPC file on disk, flush any buffered RAM batches, and free RAM."""
+        if self._ipc_writer is not None:
+            return
+        if self._reserved_bytes > 0:
+            self._store._release_writer_reservation(self._reserved_bytes)  # noqa: SLF001
+            self._reserved_bytes = 0
+
+        out_file = pa.OSFile(str(self._path), "wb")
+        try:
+            ipc_writer = pa_ipc.new_file(
+                out_file,
+                self._schema,
+                options=_lz4_ipc_write_options(),
+            )
+            for b in self._ram_batches:
+                ipc_writer.write_batch(b)
+                self._store._record_disk_write()  # noqa: SLF001
+        except BaseException:
+            out_file.close()
+            self._path.unlink(missing_ok=True)
+            raise
+
+        self._ram_batches.clear()
+        self._out_file = out_file
+        self._ipc_writer = ipc_writer
+
+    def write_batch(self, batch: pa.RecordBatch) -> None:
+        """Append one RecordBatch to RAM buffer (Auto/Turbo) or LZ4 disk stream (Eco/Overflow)."""
+        if self._closed or self._aborted:
+            raise RuntimeError("ManagedIpcWriter is already closed.")
+
+        if self._ipc_writer is not None:
+            self._ipc_writer.write_batch(batch)
+            self._store._record_disk_write()  # noqa: SLF001
+            return
+
+        if self._store.memory_mode == "eco":
+            self._switch_to_disk_spill()
+            assert self._ipc_writer is not None
+            self._ipc_writer.write_batch(batch)
+            self._store._record_disk_write()  # noqa: SLF001
+            return
+
+        b_bytes = int(batch.nbytes)
+        if self._store._try_reserve_writer_bytes(b_bytes, active_path=self._path):  # noqa: SLF001
+            self._ram_batches.append(batch)
+            self._reserved_bytes += b_bytes
+            return
+
+        # Budget exceeded -> spill buffered + subsequent batches to LZ4 disk file
+        self._switch_to_disk_spill()
+        assert self._ipc_writer is not None
+        self._ipc_writer.write_batch(batch)
+        self._store._record_disk_write()  # noqa: SLF001
+
+    def close(self) -> None:
+        """Commit buffered batches into RAM store or finalize the spilled LZ4 file."""
+        if self._closed or self._aborted:
+            return
+        self._closed = True
+
+        if self._ipc_writer is None and self._store.memory_mode == "eco":
+            self._switch_to_disk_spill()
+
+        if self._ipc_writer is not None:
+            try:
+                self._ipc_writer.close()
+            finally:
+                if self._out_file is not None and not self._out_file.closed:
+                    self._out_file.close()
+                self._ipc_writer = None
+                self._out_file = None
+            self._store._register_spilled_file(self._path)  # noqa: SLF001
+            return
+
+        batches_tuple = tuple(self._ram_batches)
+        total_bytes = self._reserved_bytes
+        self._ram_batches.clear()
+        self._reserved_bytes = 0
+        self._store._commit_in_memory_file(  # noqa: SLF001
+            self._path,
+            self._schema,
+            batches_tuple,
+            total_bytes,
+        )
+
+    def abort(self) -> None:
+        """Discard uncommitted RAM batches or partial disk file on error/cancellation."""
+        if self._aborted:
+            return
+        self._aborted = True
+        self._closed = True
+        if self._reserved_bytes > 0:
+            self._store._release_writer_reservation(self._reserved_bytes)  # noqa: SLF001
+            self._reserved_bytes = 0
+        self._ram_batches.clear()
+        if self._ipc_writer is not None:
+            try:
+                self._ipc_writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ipc_writer = None
+        if self._out_file is not None:
+            if not self._out_file.closed:
+                self._out_file.close()
+            self._out_file = None
+        self._store.remove_file(self._path)
+
+    def __enter__(self) -> ManagedIpcWriter:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if exc_type is not None:
+            self.abort()
+        else:
+            self.close()
+
+
+class TempStore:
+    """Manages RAM-First Arrow RecordBatches and LZ4-spilled IPC files for one session."""
+
+    def __init__(
+        self,
+        temp_root: Path | None = None,
+        cleanup_stale: bool = True,
+        memory_mode: MemoryMode = "eco",
+        custom_budget_mb: int | None = None,
+    ) -> None:
+        base_root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+        base_root.mkdir(parents=True, exist_ok=True)
+        if cleanup_stale:
+            cleanup_stale_sessions(temp_root=base_root)
+        session_name = f"csv_editor_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+        self._session_dir = (base_root / session_name).resolve()
+        self._session_dir.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.RLock()
+        self._counter = 0
+        self._tracked_files: set[Path] = set()
+        self._spilled_files: set[Path] = set()
+        self._open_readers: dict[
+            Path, tuple[pa.OSFile, pa_ipc.RecordBatchFileReader, ManagedIpcReader]
+        ] = {}
+        self._closed = False
+
+        # Adaptive RAM-First store + Disk-read LRU block cache
+        self._memory_mode: MemoryMode = memory_mode
+        self._custom_budget_mb: int | None = custom_budget_mb
+        self._cache_budget_bytes: int = compute_cache_budget_bytes(memory_mode, custom_budget_mb)
+
+        # Unspilled files living 100% in RAM: path -> (schema, batches, total_bytes, reader)
+        self._in_memory_files: OrderedDict[
+            Path, tuple[pa.Schema, tuple[pa.RecordBatch, ...], int, ManagedIpcReader]
+        ] = OrderedDict()
+        self._in_memory_bytes: int = 0
+
+        # Read-cached blocks from spilled disk files: (path, batch_idx) -> (batch, nbytes)
+        self._block_cache: OrderedDict[tuple[Path, int], tuple[pa.RecordBatch, int]] = OrderedDict()
+        self._disk_cache_bytes: int = 0
+
+        # Bytes currently reserved by active in-flight ManagedIpcWriters
+        self._writer_reserved_bytes: int = 0
+
+        self._cache_hits: int = 0
+        self._cache_misses: int = 0
+        self._disk_reads: int = 0
+        self._disk_writes: int = 0
+
+    @property
+    def _total_used_bytes_locked(self) -> int:
+        return self._in_memory_bytes + self._disk_cache_bytes + self._writer_reserved_bytes
+
+    @property
+    def memory_mode(self) -> MemoryMode:
+        with self._lock:
+            return self._memory_mode
+
+    @property
+    def cache_budget_bytes(self) -> int:
+        with self._lock:
+            return self._cache_budget_bytes
+
+    @property
+    def disk_read_count(self) -> int:
+        """Total physical disk batch reads performed on spilled Arrow IPC files."""
+        with self._lock:
+            return self._disk_reads
+
+    @property
+    def disk_write_count(self) -> int:
+        """Total physical disk batch writes performed when spilling Arrow IPC files."""
+        with self._lock:
+            return self._disk_writes
+
+    @property
+    def spilled_file_count(self) -> int:
+        """Number of logical `.arrow` files currently spilled to disk."""
+        with self._lock:
+            return len(self._spilled_files)
+
+    @property
+    def in_memory_file_count(self) -> int:
+        """Number of logical `.arrow` files residing purely in RAM (0 disk writes)."""
+        with self._lock:
+            return len(self._in_memory_files)
+
+    def set_memory_mode(
+        self,
+        mode: MemoryMode,
+        custom_budget_mb: int | None = None,
+    ) -> MemoryStatus:
+        """Switch memory profile and immediately spill/evict excess blocks if budget shrank."""
+        new_budget = compute_cache_budget_bytes(mode, custom_budget_mb)
+        with self._lock:
+            self._memory_mode = mode
+            self._custom_budget_mb = custom_budget_mb
+            self._cache_budget_bytes = new_budget
+            if mode == "eco":
+                while self._in_memory_files:
+                    oldest = next(iter(self._in_memory_files))
+                    self._spill_in_memory_file_locked(oldest)
+            self._evict_to_budget_locked()
+            return self.get_memory_status()
+
+    def get_memory_status(self) -> MemoryStatus:
+        """Return live RSS, RAM store/cache usage, budget, hit/miss, and spill counters."""
+        try:
+            rss = int(_PROC_HANDLE.memory_info().rss)
+        except Exception:  # noqa: BLE001
+            rss = 0
+        with self._lock:
+            used = self._in_memory_bytes + self._disk_cache_bytes + self._writer_reserved_bytes
+            return MemoryStatus(
+                mode=self._memory_mode,
+                rss_bytes=rss,
+                cache_used_bytes=used,
+                cache_budget_bytes=self._cache_budget_bytes,
+                hit_count=self._cache_hits,
+                miss_count=self._cache_misses,
+                in_memory_files=len(self._in_memory_files),
+                spilled_files=len(self._spilled_files),
+                disk_read_count=self._disk_reads,
+                disk_write_count=self._disk_writes,
+            )
+
+    # ------------------------------------------------------------------
+    # Internal Spill-to-Disk & Budget Accounting Helpers
+    # ------------------------------------------------------------------
+
+    def _record_disk_write(self) -> None:
+        with self._lock:
+            self._disk_writes += 1
+
+    def _register_spilled_file(self, resolved: Path) -> None:
+        with self._lock:
+            self._spilled_files.add(resolved)
+            self._tracked_files.add(resolved)
+
+    def _release_writer_reservation(self, nbytes: int) -> None:
+        with self._lock:
+            self._writer_reserved_bytes = max(0, self._writer_reserved_bytes - nbytes)
+
+    def _try_reserve_writer_bytes(self, nbytes: int, active_path: Path | None = None) -> bool:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TempStore has already been closed.")
+            if self._total_used_bytes_locked + nbytes <= self._cache_budget_bytes:
+                self._writer_reserved_bytes += nbytes
+                return True
+            target_after_evict = self._cache_budget_bytes - nbytes
+            if target_after_evict < 0:
+                return False
+            self._evict_down_to_locked(target_after_evict, exclude_path=active_path)
+            if self._total_used_bytes_locked + nbytes <= self._cache_budget_bytes:
+                self._writer_reserved_bytes += nbytes
+                return True
+            return False
+
+    def _commit_in_memory_file(
+        self,
+        resolved: Path,
+        schema: pa.Schema,
+        batches: tuple[pa.RecordBatch, ...],
+        total_bytes: int,
+    ) -> None:
+        with self._lock:
+            self._writer_reserved_bytes = max(0, self._writer_reserved_bytes - total_bytes)
+            if self._closed:
+                return
+            managed = ManagedIpcReader(schema=schema, ram_batches=batches)
+            self._in_memory_files[resolved] = (schema, batches, total_bytes, managed)
+            self._in_memory_files.move_to_end(resolved)
+            self._in_memory_bytes += total_bytes
+            self._tracked_files.add(resolved)
+            if self._memory_mode == "eco":
+                self._spill_in_memory_file_locked(resolved)
+            self._evict_to_budget_locked()
+
+    def _spill_in_memory_file_locked(self, resolved: Path) -> bool:
+        """Write an unspilled RAM file out to disk with LZ4 compression and free its RAM."""
+        entry = self._in_memory_files.pop(resolved, None)
+        if entry is None:
+            return False
+        schema, batches, nbytes, managed = entry
+        self._in_memory_bytes = max(0, self._in_memory_bytes - nbytes)
+
+        out_file = pa.OSFile(str(resolved), "wb")
+        try:
+            writer = pa_ipc.new_file(
+                out_file,
+                schema,
+                options=_lz4_ipc_write_options(),
+            )
+            try:
+                for b in batches:
+                    writer.write_batch(b)
+                    self._disk_writes += 1
+            finally:
+                writer.close()
+        except BaseException:
+            out_file.close()
+            resolved.unlink(missing_ok=True)
+            # Restore into memory map if disk spill failed unexpectedly
+            self._in_memory_files[resolved] = (schema, batches, nbytes, managed)
+            self._in_memory_bytes += nbytes
+            raise
+        else:
+            out_file.close()
+            self._spilled_files.add(resolved)
+            self._tracked_files.add(resolved)
+        return True
+
+    def _evict_down_to_locked(
+        self,
+        target_bytes: int,
+        exclude_path: Path | None = None,
+    ) -> None:
+        # 1. Evict clean read-cached disk blocks first (0 disk writes!)
+        while self._total_used_bytes_locked > target_bytes and self._block_cache:
+            _k, (_arr, nbytes) = self._block_cache.popitem(last=False)
+            self._disk_cache_bytes = max(0, self._disk_cache_bytes - nbytes)
+
+        # 2. Spill oldest unspilled in-memory files to LZ4 Arrow IPC on disk
+        while self._total_used_bytes_locked > target_bytes and self._in_memory_files:
+            candidate = next(
+                (p for p in self._in_memory_files if p != exclude_path),
+                None,
+            )
+            if candidate is None:
+                break
+            self._spill_in_memory_file_locked(candidate)
+
+    def _evict_to_budget_locked(self) -> None:
+        self._evict_down_to_locked(self._cache_budget_bytes)
+
+    def _evict_path_locked(self, resolved: Path) -> None:
+        ram_entry = self._in_memory_files.pop(resolved, None)
+        if ram_entry is not None:
+            self._in_memory_bytes = max(0, self._in_memory_bytes - ram_entry[2])
+
+        if self._block_cache:
+            to_remove = [k for k in self._block_cache if k[0] == resolved]
+            for k in to_remove:
+                _arr, nbytes = self._block_cache.pop(k)
+                self._disk_cache_bytes = max(0, self._disk_cache_bytes - nbytes)
+
+    # ------------------------------------------------------------------
+    # Public Writer, Reader & Column-Batch Access
+    # ------------------------------------------------------------------
+
+    def create_writer(self, path: Path, schema: pa.Schema) -> ManagedIpcWriter:
+        """Create a RAM-First / LZ4-spillable RecordBatch writer for `path`."""
+        resolved = path.resolve()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TempStore has already been closed.")
+            self._tracked_files.add(resolved)
+        return ManagedIpcWriter(self, resolved, schema)
+
+    def get_column_batch(
+        self,
+        path: Path,
+        batch_idx: int,
+        col_name: str,
+        *,
+        use_cache: bool = True,
+    ) -> pa.Array:
+        """Read one column from one RecordBatch, serving from RAM store or LRU disk cache."""
+        resolved = path.resolve()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TempStore has already been closed.")
+
+            # 1. Check unspilled RAM-First files
+            ram_entry = self._in_memory_files.get(resolved)
+            if ram_entry is not None:
+                if use_cache:
+                    self._in_memory_files.move_to_end(resolved)
+                    self._cache_hits += 1
+                schema, batches, _nbytes, _managed = ram_entry
+                col_idx = schema.get_field_index(col_name)
+                if col_idx < 0:
+                    raise KeyError(f"Column {col_name!r} not found in {resolved.name}")
+                return batches[batch_idx].column(col_idx)
+
+            # 2. Check LRU block cache for spilled disk files
+            key = (resolved, batch_idx)
+            if use_cache:
+                cached = self._block_cache.get(key)
+                if cached is not None:
+                    self._block_cache.move_to_end(key)
+                    self._cache_hits += 1
+                    batch = cached[0]
+                    col_idx = batch.schema.get_field_index(col_name)
+                    if col_idx < 0:
+                        raise KeyError(f"Column {col_name!r} not found in {resolved.name}")
+                    return batch.column(col_idx)
+
+            # 3. Read physical RecordBatch from disk via OSFile reader
+            self._cache_misses += 1
+            self._disk_reads += 1
+            ipc_reader, _managed = self._open_disk_ipc_reader_locked(resolved)
+            col_idx = ipc_reader.schema.get_field_index(col_name)
+            if col_idx < 0:
+                raise KeyError(f"Column {col_name!r} not found in {resolved.name}")
+            batch = ipc_reader.get_batch(batch_idx)
+            if use_cache:
+                nbytes = int(batch.nbytes)
+                if nbytes <= self._cache_budget_bytes:
+                    target = self._cache_budget_bytes - nbytes
+                    if self._total_used_bytes_locked > target:
+                        self._evict_down_to_locked(target)
+                    if self._total_used_bytes_locked + nbytes <= self._cache_budget_bytes:
+                        self._block_cache[key] = (batch, nbytes)
+                        self._disk_cache_bytes += nbytes
+            return batch.column(col_idx)
+
+    @property
+    def session_dir(self) -> Path:
+        """Return the unique session temporary directory."""
+        return self._session_dir
+
+    @property
+    def open_reader_count(self) -> int:
+        """Return the number of currently open OSFile-backed IPC readers."""
+        with self._lock:
+            return len(self._open_readers)
+
+    def next_path(self, prefix: str = "base", suffix: str = ".arrow") -> Path:
+        """Allocate a new strictly monotonically increasing immutable logical path."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TempStore has already been closed.")
+            filename = f"{prefix}_{self._counter:04d}{suffix}"
+            self._counter += 1
+            path = (self._session_dir / filename).resolve()
+            self._tracked_files.add(path)
+            return path
+
+    def _open_disk_ipc_reader_locked(
+        self, resolved: Path
+    ) -> tuple[pa_ipc.RecordBatchFileReader, ManagedIpcReader]:
+        existing = self._open_readers.get(resolved)
+        if existing is not None:
+            os_file, reader, managed = existing
+            if not os_file.closed:
+                return reader, managed
+            self._open_readers.pop(resolved, None)
+
+        os_file = pa.OSFile(str(resolved), "rb")
+        try:
+            reader = pa_ipc.open_file(os_file)
+        except Exception:
+            os_file.close()
+            raise
+
+        managed = ManagedIpcReader(schema=reader.schema, ipc_reader=reader)
+        self._open_readers[resolved] = (os_file, reader, managed)
+        self._spilled_files.add(resolved)
+        return reader, managed
+
+    def open_reader(self, path: Path) -> ManagedIpcReader:
+        """Return a cached ManagedIpcReader backed by RAM or pa.OSFile (never mmap)."""
+        resolved = path.resolve()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("TempStore has already been closed.")
+            ram_entry = self._in_memory_files.get(resolved)
+            if ram_entry is not None:
+                self._in_memory_files.move_to_end(resolved)
+                _schema, _batches, _nbytes, managed = ram_entry
+                return managed
+
+            _ipc_reader, managed = self._open_disk_ipc_reader_locked(resolved)
+            return managed
+
+    def close_reader(self, path: Path) -> None:
+        """Deterministically close the OSFile handle for `path` if currently open."""
+        resolved = path.resolve()
+        with self._lock:
+            entry = self._open_readers.pop(resolved, None)
+            if entry is not None:
+                os_file, _reader, _managed = entry
+                if not os_file.closed:
+                    os_file.close()
+
+    def remove_file(self, path: Path) -> None:
+        """Drop any RAM batches, close any open reader, and unlink spilled disk file."""
+        resolved = path.resolve()
+        with self._lock:
+            self._evict_path_locked(resolved)
+            self.close_reader(resolved)
+            if resolved in self._spilled_files or resolved.exists():
+                resolved.unlink(missing_ok=True)
+            self._spilled_files.discard(resolved)
+            self._tracked_files.discard(resolved)
+
+    def release_unreferenced(self, referenced_paths: set[Path]) -> list[Path]:
+        """Free unreferenced RAM streams, close readers, and delete unreferenced disk files."""
+        keep = {p.resolve() for p in referenced_paths}
+        removed: list[Path] = []
+
+        with self._lock:
+            candidates: set[Path] = set(self._tracked_files)
+            candidates.update(self._in_memory_files.keys())
+            candidates.update(self._spilled_files)
+            candidates.update(self._open_readers.keys())
+            candidates.update(k[0] for k in self._block_cache)
+            if self._session_dir.exists():
+                for child in self._session_dir.iterdir():
+                    if child.is_file():
+                        candidates.add(child.resolve())
+
+            for path in sorted(candidates):
+                if path in keep:
+                    continue
+                was_tracked_or_on_disk = (
+                    path in self._in_memory_files
+                    or path in self._spilled_files
+                    or path.exists()
+                )
+                self._evict_path_locked(path)
+                self.close_reader(path)
+                if path.parent == self._session_dir:
+                    if path in self._spilled_files or path.exists():
+                        path.unlink(missing_ok=True)
+                    if was_tracked_or_on_disk:
+                        removed.append(path)
+                self._spilled_files.discard(path)
+                self._tracked_files.discard(path)
+
+        return removed
+
+    def close_all(self) -> None:
+        """Clear all RAM batches, close all OSFile handles, and remove session temp directory."""
+        with self._lock:
+            self._in_memory_files.clear()
+            self._in_memory_bytes = 0
+            self._block_cache.clear()
+            self._disk_cache_bytes = 0
+            self._writer_reserved_bytes = 0
+            for os_file, _reader, _managed in list(self._open_readers.values()):
+                if not os_file.closed:
+                    os_file.close()
+            self._open_readers.clear()
+            self._spilled_files.clear()
+            self._tracked_files.clear()
+            self._closed = True
+
+        gc.collect()
+        shutil.rmtree(self._session_dir, ignore_errors=True)
+
+    def __enter__(self) -> TempStore:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close_all()

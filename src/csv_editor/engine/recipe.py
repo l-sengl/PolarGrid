@@ -1,0 +1,530 @@
+"""Background Recipe Recorder, JSON 1-Click Templates, RecipeRunner, and AI-Prompt Export.
+
+Strictly headless (NO PySide6 imports). Executes saved `.csvrecipe.json` templates
+out-of-core via an isolated `CsvEngine` instance with bounded RAM.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from csv_editor.engine.mojibake import CHARSET_PRESETS, MojibakeRepairConfig
+from csv_editor.engine.types import (
+    CancelToken,
+    ColumnTypeConversionConfig,
+    CsvExportConfig,
+    CsvImportConfig,
+    DateConversionConfig,
+    ExpressionMode,
+    FilterCondition,
+    ProgressCallback,
+    SortSpec,
+    noop_progress,
+)
+
+RECIPE_SCHEMA_VERSION: int = 1
+
+RecipeStepKind = Literal[
+    "filter",
+    "sort",
+    "delete_filtered_rows",
+    "delete_every_nth_row",
+    "deduplicate",
+    "insert_column",
+    "rename_column",
+    "duplicate_column",
+    "drop_column",
+    "reorder_columns",
+    "trim",
+    "find_replace",
+    "split_text_to_columns",
+    "mojibake_repair",
+    "convert_date_format",
+    "convert_column_type",
+    "auto_fill",
+    "formula_column",
+    "expression_column",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class RecipeStep:
+    """Single JSON-serializable, human-readable transformation step."""
+
+    kind: RecipeStepKind
+    params: dict[str, Any]
+    label: str
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "params": self.params,
+            "label": self.label,
+            "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RecipeStep:
+        return cls(
+            kind=data["kind"],
+            params=dict(data.get("params", {})),
+            label=str(data.get("label", data["kind"])),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Recipe:
+    """Complete reproducible CSV pipeline (import -> steps -> export)."""
+
+    version: int = RECIPE_SCHEMA_VERSION
+    name: str = "Unbenanntes Rezept"
+    created_at: str = field(
+        default_factory=lambda: datetime.datetime.now().isoformat(timespec="seconds")
+    )
+    import_config: dict[str, Any] = field(default_factory=dict)
+    steps: tuple[RecipeStep, ...] = ()
+    export_config: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "name": self.name,
+            "created_at": self.created_at,
+            "import_config": dict(self.import_config),
+            "steps": [s.to_dict() for s in self.steps],
+            "export_config": dict(self.export_config),
+        }
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Recipe:
+        ver = int(data.get("version", RECIPE_SCHEMA_VERSION))
+        if ver != RECIPE_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported recipe schema version: {ver}")
+        raw_steps = data.get("steps", [])
+        return cls(
+            version=ver,
+            name=str(data.get("name", "Unbenanntes Rezept")),
+            created_at=str(
+                data.get(
+                    "created_at",
+                    datetime.datetime.now().isoformat(timespec="seconds"),
+                )
+            ),
+            import_config=dict(data.get("import_config", {})),
+            steps=tuple(RecipeStep.from_dict(s) for s in raw_steps),
+            export_config=dict(data.get("export_config", {})),
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> Recipe:
+        return cls.from_dict(json.loads(text))
+
+    def save(self, path: Path) -> None:
+        Path(path).write_text(self.to_json(), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path) -> Recipe:
+        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# RecipeRunner: Headless Out-of-Core Execution via Isolated CsvEngine
+# ---------------------------------------------------------------------------
+
+
+def _resolve_col_id(columns: tuple[Any, ...], name_or_id: str) -> str:
+    """Resolve a column name (preferred) or col_id against current snapshot columns."""
+    for c in columns:
+        if c.name == name_or_id:
+            return str(c.col_id)
+    for c in columns:
+        if c.col_id == name_or_id:
+            return str(c.col_id)
+    raise KeyError(f"Spalte '{name_or_id}' nicht in der Zieldatei gefunden.")
+
+
+class RecipeRunner:
+    """Executes a saved `Recipe` headless on a new input CSV with bounded RAM."""
+
+    @staticmethod
+    def run(
+        recipe: Recipe,
+        input_path: Path,
+        output_path: Path,
+        progress_cb: ProgressCallback | None = None,
+        cancel_token: CancelToken | None = None,
+        temp_root: Path | None = None,
+    ) -> Path:
+        """Run `recipe` on `input_path` and stream-export the result to `output_path`."""
+        from csv_editor.engine.csv_engine import CsvEngine
+
+        progress = progress_cb if progress_cb is not None else noop_progress
+        in_path = Path(input_path)
+        out_path = Path(output_path)
+
+        active_steps = [s for s in recipe.steps if s.enabled]
+        total_stages = 2 + len(active_steps)  # import + steps + export
+
+        def _stage_progress(stage_idx: int, label: str) -> ProgressCallback:
+            base = int((stage_idx * 100) // total_stages)
+            span = max(1, int(100 // total_stages))
+
+            def _cb(pct: int, msg: str) -> None:
+                overall = min(99, base + int((pct * span) // 100))
+                progress(overall, f"[{stage_idx + 1}/{total_stages}] {label}: {msg}")
+
+            return _cb
+
+        engine = CsvEngine(temp_root=temp_root)
+        try:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+
+            # 1. Import
+            imp = recipe.import_config
+            raw_col_types = imp.get("column_types") or {}
+            parsed_col_types = {int(k): v for k, v in raw_col_types.items()}
+            import_cfg = CsvImportConfig(
+                path=in_path,
+                encoding=str(imp.get("encoding", "utf-8")),
+                delimiter=str(imp.get("delimiter", ";")),
+                quote_char=imp.get("quote_char", '"'),
+                line_terminator=imp.get("line_terminator", "auto"),
+                has_header=bool(imp.get("has_header", True)),
+                skip_rows=int(imp.get("skip_rows", 0)),
+                all_as_text=bool(imp.get("all_as_text", True)),
+                column_types=parsed_col_types,
+                import_date_target_format=str(
+                    imp.get("import_date_target_format", "YYYY-MM-DD")
+                ),
+            )
+            progress(0, f"Importiere {in_path.name}...")
+            engine.load_csv(
+                import_cfg,
+                cancel=cancel_token,
+                progress=_stage_progress(0, "Import"),
+            )
+
+            # 2. Execute enabled steps sequentially
+            for idx, step in enumerate(active_steps):
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                cb = _stage_progress(idx + 1, step.label)
+                RecipeRunner._apply_step(engine, step, cancel=cancel_token, progress=cb)
+
+            # 3. Export
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            exp = recipe.export_config
+            export_cfg = CsvExportConfig(
+                path=out_path,
+                encoding=str(exp.get("encoding", "utf-8")),
+                delimiter=str(exp.get("delimiter", import_cfg.delimiter)),
+                quote_char=exp.get("quote_char", '"'),
+                line_terminator=exp.get("line_terminator", "\n"),
+                include_header=bool(exp.get("include_header", True)),
+            )
+            only_visible = bool(exp.get("only_visible", False))
+            engine.export_csv(
+                export_cfg,
+                only_visible=only_visible,
+                cancel=cancel_token,
+                progress=_stage_progress(total_stages - 1, "Export"),
+            )
+            progress(100, f"Vorlage abgeschlossen → {out_path.name}")
+            return out_path
+        finally:
+            engine.close()
+
+    @staticmethod
+    def _apply_step(
+        engine: Any,
+        step: RecipeStep,
+        cancel: CancelToken | None,
+        progress: ProgressCallback,
+    ) -> None:
+        snap = engine.current_snapshot
+        cols = snap.columns
+        p = step.params
+        kind = step.kind
+
+        if kind == "filter":
+            raw_filters = p.get("filters", [])
+            conditions = [
+                FilterCondition(
+                    col_id=_resolve_col_id(cols, f["col"]),
+                    op=f["op"],
+                    value=(
+                        set(f["value"])
+                        if f["op"] in ("in_set", "not_in_set") and isinstance(f.get("value"), list)
+                        else f.get("value")
+                    ),
+                    value2=f.get("value2"),
+                    case_sensitive=bool(f.get("case_sensitive", False)),
+                )
+                for f in raw_filters
+            ]
+            sorts = list(snap.active_sorts)
+            engine.apply_filters_and_sort(conditions, sorts, cancel=cancel, progress=progress)
+
+        elif kind == "sort":
+            raw_sorts = p.get("sorts", [])
+            sorts = [
+                SortSpec(
+                    col_id=_resolve_col_id(cols, s["col"]),
+                    descending=bool(s.get("descending", False)),
+                    nulls_last=bool(s.get("nulls_last", True)),
+                )
+                for s in raw_sorts
+            ]
+            filters = list(snap.active_filters)
+            engine.apply_filters_and_sort(filters, sorts, cancel=cancel, progress=progress)
+
+        elif kind == "delete_filtered_rows":
+            engine.delete_filtered_rows(
+                keep_instead_of_delete=bool(p.get("keep_instead_of_delete", False)),
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "delete_every_nth_row":
+            engine.delete_every_nth_row(
+                n=int(p.get("n", 2)),
+                offset=int(p.get("offset", 0)),
+                on_visible_only=bool(p.get("on_visible_only", False)),
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "deduplicate":
+            col_ids = [_resolve_col_id(cols, name) for name in p.get("cols", [])]
+            engine.deduplicate(
+                subset_col_ids=col_ids,
+                keep=p.get("keep", "first"),
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "insert_column":
+            engine.insert_column(int(p.get("at_idx", len(cols))), str(p["name"]))
+
+        elif kind == "rename_column":
+            cid = _resolve_col_id(cols, p["old_name"])
+            engine.rename_column(cid, str(p["new_name"]))
+
+        elif kind == "duplicate_column":
+            cid = _resolve_col_id(cols, p["col"])
+            raw_idx = p.get("target_idx")
+            target_idx = int(raw_idx) if raw_idx is not None else None
+            raw_new_name = p.get("new_name")
+            engine.duplicate_column(
+                cid,
+                target_idx=target_idx,
+                new_name=str(raw_new_name) if raw_new_name else None,
+            )
+
+        elif kind == "drop_column":
+            col_ids = [_resolve_col_id(cols, name) for name in p.get("cols", [])]
+            engine.delete_columns(col_ids)
+
+        elif kind == "reorder_columns":
+            col_ids = [_resolve_col_id(cols, name) for name in p.get("cols", [])]
+            engine.reorder_columns(col_ids)
+
+        elif kind == "trim":
+            col_ids = [_resolve_col_id(cols, name) for name in p.get("cols", [])]
+            engine.transform_text(
+                col_ids=col_ids,
+                mode=p.get("mode", "trim"),
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "find_replace":
+            raw_cols = p.get("cols")
+            col_ids = (
+                [_resolve_col_id(cols, name) for name in raw_cols]
+                if raw_cols is not None
+                else None
+            )
+            engine.replace_all(
+                query=str(p["query"]),
+                replacement=str(p["replacement"]),
+                col_ids=col_ids,
+                case_sensitive=bool(p.get("case_sensitive", False)),
+                regex=bool(p.get("regex", False)),
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "split_text_to_columns":
+            cid = _resolve_col_id(cols, p["col"])
+            engine.split_text_to_columns(
+                col_id=cid,
+                delimiter=str(p["delimiter"]),
+                max_splits=int(p.get("max_splits", 0)),
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind == "mojibake_repair":
+            raw_cols = p.get("cols")
+            col_ids = (
+                [_resolve_col_id(cols, name) for name in raw_cols]
+                if raw_cols
+                else [c.col_id for c in cols]
+            )
+            cfg = MojibakeRepairConfig(
+                col_ids=col_ids,
+                encode_as=str(p.get("encode_as", "cp1252")),
+                decode_as=str(p.get("decode_as", "utf-8")),
+                passes=int(p.get("passes", 1)),
+                only_suspicious=bool(p.get("only_suspicious", True)),
+                target_chars=str(p.get("target_chars", CHARSET_PRESETS["de"])),
+                in_place=bool(p.get("in_place", True)),
+            )
+            engine.apply_mojibake_repair(cfg, progress_cb=progress, cancel_token=cancel)
+
+        elif kind == "convert_date_format":
+            raw_cols = p.get("cols") or []
+            col_ids = [_resolve_col_id(cols, name) for name in raw_cols]
+            cfg = DateConversionConfig(
+                col_ids=col_ids,
+                source_mode=p.get("source_mode", "auto_dmy"),
+                custom_source_format=str(p.get("custom_source_format", "")),
+                target_format=str(p.get("target_format", "TT.MM.JJJJ")),
+                locale=p.get("locale", "de"),
+                keep_unparsed=bool(p.get("keep_unparsed", True)),
+                in_place=bool(p.get("in_place", True)),
+                new_col_name=p.get("new_col_name"),
+            )
+            engine.convert_date_format(cfg, progress_cb=progress, cancel_token=cancel)
+
+        elif kind == "convert_column_type":
+            raw_cols = p.get("cols") or []
+            col_ids = [_resolve_col_id(cols, name) for name in raw_cols]
+            type_cfg = ColumnTypeConversionConfig(
+                col_ids=col_ids,
+                target_type=p.get("target_type", "number"),
+                decimal_separator=p.get("decimal_separator", "auto"),
+                on_unparsable=p.get("on_unparsable", "null"),
+                in_place=bool(p.get("in_place", True)),
+                new_col_name=p.get("new_col_name"),
+            )
+            engine.convert_column_type(type_cfg, progress_cb=progress, cancel_token=cancel)
+
+        elif kind == "auto_fill":
+            raw_cols = p.get("cols") or []
+            col_ids = [_resolve_col_id(cols, name) for name in raw_cols]
+            s_start = int(p.get("source_start", 0))
+            s_stop = int(p.get("source_stop", 1))
+            s_step = int(p.get("source_step", 1))
+            t_start = int(p.get("target_start", 1))
+            t_step = int(p.get("target_step", 1))
+            t_stop = (
+                snap.visible_rows
+                if bool(p.get("fill_to_end", False))
+                else min(int(p.get("target_stop", snap.visible_rows)), snap.visible_rows)
+            )
+            src_formulas = p.get("source_formulas") or {}
+            if src_formulas and s_start < snap.visible_rows:
+                seed_edits = [
+                    (s_start, _resolve_col_id(cols, cname), str(f_str))
+                    for cname, f_str in src_formulas.items()
+                    if f_str
+                ]
+                if seed_edits:
+                    engine.set_cells(seed_edits)
+            engine.auto_fill(
+                source_rows=slice(s_start, s_stop, s_step),
+                target_rows=slice(t_start, t_stop, t_step),
+                col_ids=col_ids,
+                cancel=cancel,
+                progress=progress,
+            )
+
+        elif kind in ("formula_column", "expression_column"):
+            raw_mode = p.get("mode", "calc")
+            mode: ExpressionMode = "calc" if raw_mode == "formula" else raw_mode
+            target_col_name = str(p["target_col_name"])
+            overwrite_name = p.get("overwrite_col")
+            overwrite_cid = (
+                _resolve_col_id(cols, overwrite_name) if overwrite_name else None
+            )
+            engine.apply_expression_column(
+                target_col_name=target_col_name,
+                overwrite_col_id=overwrite_cid,
+                expr_text=str(p["expr_text"]),
+                mode=mode,
+                only_visible=bool(p.get("only_visible", False)),
+                cancel=cancel,
+                progress=progress,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Compact Human- & AI-Readable Pipeline Specification Export
+# ---------------------------------------------------------------------------
+
+
+def format_recipe_as_prompt(recipe: Recipe) -> str:
+    """Format a `Recipe` as a concise Markdown specification & ready-to-use AI prompt."""
+    imp = recipe.import_config
+    exp = recipe.export_config
+    active_steps = [s for s in recipe.steps if s.enabled]
+
+    imp_enc = imp.get("encoding", "utf-8")
+    imp_delim = imp.get("delimiter", ";")
+    imp_quote = imp.get("quote_char", '"')
+    imp_eol = imp.get("line_terminator", "auto")
+    imp_header = imp.get("has_header", True)
+    imp_skip = imp.get("skip_rows", 0)
+    imp_text = imp.get("all_as_text", True)
+
+    exp_enc = exp.get("encoding", "utf-8")
+    exp_delim = exp.get("delimiter", imp_delim)
+    exp_quote = exp.get("quote_char", '"')
+    exp_eol = exp.get("line_terminator", "\n")
+    exp_header = exp.get("include_header", True)
+
+    lines: list[str] = [
+        f"# CSV-Pipeline-Spezifikation: {recipe.name}",
+        "",
+        "## Import-Einstellungen",
+        f"- Encoding: `{imp_enc}` | Trennzeichen: `{imp_delim}` | Quote: `{imp_quote}`",
+        f"- Zeilenende: `{imp_eol}` | Header: `{imp_header}` | Skip-Rows: `{imp_skip}` "
+        f"| Alles als Text: `{imp_text}`",
+        "",
+        f"## Aktive Transformationsschritte ({len(active_steps)})",
+    ]
+
+    if not active_steps:
+        lines.append("- *(Keine Transformationsschritte aktiv)*")
+    else:
+        for idx, step in enumerate(active_steps, start=1):
+            lines.append(f"{idx}. **{step.label}** (`{step.kind}`)")
+
+    lines.extend(
+        [
+            "",
+            "## Export-Einstellungen",
+            f"- Encoding: `{exp_enc}` | Trennzeichen: `{exp_delim}` | Quote: `{exp_quote}` "
+            f"| Zeilenende: `{exp_eol!r}` | Header: `{exp_header}`",
+            "",
+            "## Maschinenlesbares Rezept-JSON",
+            "```json",
+            recipe.to_json(),
+            "```",
+            "",
+        ]
+    )
+    return "\n".join(lines)

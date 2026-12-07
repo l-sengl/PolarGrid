@@ -1,0 +1,390 @@
+"""Sparse copy-on-write EditOverlay and automatic Arrow sidecar promotion.
+
+All edits are keyed by `physical_row_id` (NEVER `visual_row`) so manual edits remain
+attached to their physical rows across filtering, sorting, and row deletions.
+
+When a column's dirty cell count exceeds `OVERLAY_PROMOTION_THRESHOLD` (100,000),
+`promote_overlay_column` streams that column batch-by-batch (`BATCH_SIZE = 65_536`)
+into a new uncompressed Arrow IPC sidecar file and clears the promoted entries from
+the in-memory overlay.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pyarrow as pa
+
+from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.types import (
+    BATCH_SIZE,
+    INSERTED_ROW_BIT,
+    OVERLAY_PROMOTION_THRESHOLD,
+    CancelToken,
+    ColumnRef,
+    ProgressCallback,
+    noop_progress,
+)
+
+
+class EditOverlay(Mapping[str, Mapping[int, Any]]):
+    """Immutable copy-on-write mapping of `col_id -> {physical_row_id: value}`.
+
+    Implements `Mapping[str, Mapping[int, Any]]` so it can be passed directly to
+    `read_columns_for_physical_ids` and `export_snapshot_to_csv`.
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[str, Mapping[int, Any]] | None = None) -> None:
+        if not data:
+            self._data: dict[str, dict[int, Any]] = {}
+        else:
+            self._data = {
+                col_id: dict(row_map)
+                for col_id, row_map in data.items()
+                if row_map
+            }
+
+    @classmethod
+    def _from_owned(cls, owned: dict[str, dict[int, Any]]) -> EditOverlay:
+        obj = cls.__new__(cls)
+        obj._data = owned
+        return obj
+
+    def __getitem__(self, col_id: str) -> Mapping[int, Any]:
+        return self._data[col_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __bool__(self) -> bool:
+        return bool(self._data)
+
+    def get_cell(self, col_id: str, physical_row_id: int, default: Any = None) -> Any:
+        """Look up a single cell override by `(col_id, physical_row_id)`."""
+        col_map = self._data.get(col_id)
+        if col_map is None:
+            return default
+        return col_map.get(physical_row_id, default)
+
+    def has_cell(self, col_id: str, physical_row_id: int) -> bool:
+        """Return True if `(col_id, physical_row_id)` has an override in this overlay."""
+        col_map = self._data.get(col_id)
+        return col_map is not None and physical_row_id in col_map
+
+    def col_edit_count(self, col_id: str) -> int:
+        """Return the number of dirty cells currently stored for `col_id`."""
+        col_map = self._data.get(col_id)
+        return len(col_map) if col_map is not None else 0
+
+    def physical_edit_count(self, col_id: str, physical_row_count: int) -> int:
+        """Return the number of dirty physical-row cells (`0 <= pid < physical_row_count`)."""
+        col_map = self._data.get(col_id)
+        if not col_map:
+            return 0
+        return sum(1 for pid in col_map if 0 <= pid < physical_row_count)
+
+    def total_edit_count(self) -> int:
+        """Return the total number of dirty cells across all columns."""
+        return sum(len(col_map) for col_map in self._data.values())
+
+    def columns_exceeding(
+        self,
+        threshold: int = OVERLAY_PROMOTION_THRESHOLD,
+        physical_row_count: int | None = None,
+    ) -> list[str]:
+        """Return `col_id`s whose overlay entry count exceeds `threshold`.
+
+        When `physical_row_count` is supplied, only columns that actually have
+        promotable physical-row edits (`0 <= pid < physical_row_count`) are returned.
+        """
+        result: list[str] = []
+        for col_id, col_map in self._data.items():
+            if len(col_map) <= threshold:
+                continue
+            if physical_row_count is not None:
+                if any(0 <= pid < physical_row_count for pid in col_map):
+                    result.append(col_id)
+            else:
+                result.append(col_id)
+        return result
+
+    def with_edits(self, edits_by_col: Mapping[str, Mapping[int, Any]]) -> EditOverlay:
+        """Return a new `EditOverlay` applying `edits_by_col` via copy-on-write.
+
+        Unmodified column dicts are shared without copying.
+        """
+        if not edits_by_col:
+            return self
+        new_data: dict[str, dict[int, Any]] = dict(self._data)
+        changed = False
+        for col_id, row_updates in edits_by_col.items():
+            if not row_updates:
+                continue
+            existing = self._data.get(col_id)
+            merged = dict(existing) if existing is not None else {}
+            merged.update(row_updates)
+            new_data[col_id] = merged
+            changed = True
+        if not changed:
+            return self
+        return EditOverlay._from_owned(new_data)
+
+    def without_columns(self, col_ids: Iterable[str]) -> EditOverlay:
+        """Return a new `EditOverlay` with the specified columns removed (CoW)."""
+        remove_set = set(col_ids)
+        if not remove_set or not any(cid in self._data for cid in remove_set):
+            return self
+        new_data = {cid: cmap for cid, cmap in self._data.items() if cid not in remove_set}
+        return EditOverlay._from_owned(new_data)
+
+    def without_physical_edits(self, col_id: str, physical_row_count: int) -> EditOverlay:
+        """Return a new `EditOverlay` with promoted physical-row edits for `col_id` cleared.
+
+        Any synthetic inserted-row edits (`pid >= INSERTED_ROW_BIT`) are preserved.
+        """
+        col_map = self._data.get(col_id)
+        if not col_map:
+            return self
+        remaining = {
+            pid: val
+            for pid, val in col_map.items()
+            if pid >= INSERTED_ROW_BIT or pid >= physical_row_count
+        }
+        new_data = dict(self._data)
+        if remaining:
+            new_data[col_id] = remaining
+        else:
+            new_data.pop(col_id, None)
+        return EditOverlay._from_owned(new_data)
+
+
+def _polars_to_arrow_type(dtype: pl.DataType) -> pa.DataType:
+    if dtype == pl.Int64:
+        return pa.int64()
+    if dtype == pl.Float64:
+        return pa.float64()
+    if dtype == pl.Boolean:
+        return pa.bool_()
+    return pa.string()
+
+
+def _arrow_to_polars_type(arrow_type: pa.DataType) -> pl.DataType:
+    if pa.types.is_int64(arrow_type):
+        return pl.Int64()
+    if pa.types.is_float64(arrow_type):
+        return pl.Float64()
+    if pa.types.is_boolean(arrow_type):
+        return pl.Boolean()
+    return pl.String()
+
+
+def _resolve_target_arrow_type(
+    base_arrow_type: pa.DataType,
+    values: Iterable[Any],
+) -> pa.DataType:
+    """Determine a lossless Arrow type capable of storing `base_arrow_type` plus `values`."""
+    if pa.types.is_string(base_arrow_type) or pa.types.is_large_string(base_arrow_type):
+        return pa.string()
+
+    if pa.types.is_int64(base_arrow_type):
+        saw_float = False
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                return pa.string()
+            if isinstance(v, int):
+                continue
+            if isinstance(v, float):
+                saw_float = True
+                continue
+            return pa.string()
+        return pa.float64() if saw_float else pa.int64()
+
+    if pa.types.is_float64(base_arrow_type):
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                return pa.string()
+            if isinstance(v, (int, float)):
+                continue
+            return pa.string()
+        return pa.float64()
+
+    if pa.types.is_boolean(base_arrow_type):
+        for v in values:
+            if v is None or isinstance(v, bool):
+                continue
+            return pa.string()
+        return pa.bool_()
+
+    return pa.string()
+
+
+def _coerce_for_arrow(value: Any, target_type: pa.DataType) -> Any:
+    if value is None:
+        return None
+    if pa.types.is_string(target_type):
+        return value if isinstance(value, str) else str(value)
+    if pa.types.is_float64(target_type):
+        return float(value)
+    if pa.types.is_int64(target_type):
+        return int(value)
+    if pa.types.is_boolean(target_type):
+        return bool(value)
+    return value
+
+
+def promote_overlay_column(
+    col_ref: ColumnRef,
+    physical_row_count: int,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+    batch_size: int = BATCH_SIZE,
+) -> tuple[ColumnRef, EditOverlay]:
+    """Materialize a column's physical-row overlay edits into a new Arrow IPC sidecar file.
+
+    Streams in fixed `batch_size` (65,536) RecordBatches with bounded memory and clears
+    all promoted physical-row entries from the returned `EditOverlay`.
+    """
+    col_edits = overlay.get(col_ref.col_id)
+    if not col_edits or physical_row_count <= 0:
+        return col_ref, overlay
+
+    # Bucket physical-row edits by batch index for O(1) lookup per 65k batch
+    edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
+    for pid, val in col_edits.items():
+        if 0 <= pid < physical_row_count:
+            b_idx = pid // batch_size
+            b_off = pid % batch_size
+            bucket = edits_by_batch.get(b_idx)
+            if bucket is None:
+                edits_by_batch[b_idx] = [(b_off, val)]
+            else:
+                bucket.append((b_off, val))
+
+    if not edits_by_batch:
+        return col_ref, overlay
+
+    base_arrow_type = _polars_to_arrow_type(col_ref.dtype)
+    target_arrow_type = _resolve_target_arrow_type(
+        base_arrow_type,
+        (val for bucket in edits_by_batch.values() for _, val in bucket),
+    )
+
+    physical_name = col_ref.physical_name or col_ref.col_id
+    schema = pa.schema([pa.field(physical_name, target_arrow_type)])
+    sidecar_path: Path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+
+    src_reader = (
+        temp_store.open_reader(col_ref.ipc_path)
+        if col_ref.ipc_path is not None
+        else None
+    )
+    src_col_idx = (
+        src_reader.schema.get_field_index(col_ref.physical_name)
+        if src_reader is not None
+        else -1
+    )
+    num_batches = (physical_row_count + batch_size - 1) // batch_size
+
+    with temp_store.create_writer(sidecar_path, schema) as writer:
+        for b_idx in range(num_batches):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+
+            expected_rows = min(batch_size, physical_row_count - b_idx * batch_size)
+            batch_edits = edits_by_batch.get(b_idx)
+
+            if (
+                src_reader is not None
+                and col_ref.ipc_path is not None
+                and src_col_idx >= 0
+                and b_idx < src_reader.num_record_batches
+            ):
+                src_col = temp_store.get_column_batch(
+                    col_ref.ipc_path, b_idx, col_ref.physical_name
+                )
+                if len(src_col) > expected_rows:
+                    src_col = src_col.slice(0, expected_rows)
+                if (
+                    not batch_edits
+                    and src_col.type == target_arrow_type
+                    and len(src_col) == expected_rows
+                ):
+                    arr = src_col
+                else:
+                    values = src_col.to_pylist()
+                    if len(values) < expected_rows:
+                        values.extend([None] * (expected_rows - len(values)))
+                    if src_col.type != target_arrow_type:
+                        values = [_coerce_for_arrow(v, target_arrow_type) for v in values]
+                    if batch_edits:
+                        for off, val in batch_edits:
+                            if 0 <= off < expected_rows:
+                                values[off] = _coerce_for_arrow(val, target_arrow_type)
+                    arr = pa.array(values, type=target_arrow_type)
+            else:
+                values = [None] * expected_rows
+                if batch_edits:
+                    for off, val in batch_edits:
+                        if 0 <= off < expected_rows:
+                            values[off] = _coerce_for_arrow(val, target_arrow_type)
+                arr = pa.array(values, type=target_arrow_type)
+
+            writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
+            pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
+            progress(pct, f"Materialisiere Spalte '{col_ref.name}' ({pct} %)...")
+
+    new_col_ref = replace(
+        col_ref,
+        ipc_path=sidecar_path,
+        physical_name=physical_name,
+        dtype=_arrow_to_polars_type(target_arrow_type),
+    )
+    new_overlay = overlay.without_physical_edits(col_ref.col_id, physical_row_count)
+    return new_col_ref, new_overlay
+
+
+def promote_oversized_columns(
+    columns: tuple[ColumnRef, ...],
+    physical_row_count: int,
+    overlay: EditOverlay,
+    temp_store: TempStore,
+    threshold: int = OVERLAY_PROMOTION_THRESHOLD,
+    cancel: CancelToken | None = None,
+    progress: ProgressCallback = noop_progress,
+) -> tuple[tuple[ColumnRef, ...], EditOverlay]:
+    """Promote every column in `overlay` exceeding `threshold` entries into a sidecar IPC file."""
+    oversized = set(overlay.columns_exceeding(threshold, physical_row_count=physical_row_count))
+    if not oversized:
+        return columns, overlay
+
+    updated_cols: list[ColumnRef] = []
+    cur_overlay = overlay
+    for col in columns:
+        if col.col_id in oversized:
+            new_col, cur_overlay = promote_overlay_column(
+                col_ref=col,
+                physical_row_count=physical_row_count,
+                overlay=cur_overlay,
+                temp_store=temp_store,
+                cancel=cancel,
+                progress=progress,
+            )
+            updated_cols.append(new_col)
+        else:
+            updated_cols.append(col)
+    return tuple(updated_cols), cur_overlay

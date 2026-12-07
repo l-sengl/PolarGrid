@@ -1,0 +1,777 @@
+"""Vectorized out-of-core date parsing, formatting, and chronological sort detection.
+
+100% Qt-free engine module operating strictly on 65,536-row batches via `TempStore`.
+Supports LibreOffice Calc-style date format codes (`TT.MM.JJJJ`, `JJJJ-MM-TT`,
+`DD.MM.YYYY`, `HH:MM:SS`) as well as `strftime` (`%d.%m.%Y`), ambiguous DMY/MDY/YMD
+source modes, Excel serial dates, Unix timestamps, German/English month names, and
+lossless preservation of unparsable text cells (`keep_unparsed=True`).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any, Literal
+
+import polars as pl
+import pyarrow as pa
+
+from csv_editor.engine.exporter import read_columns_for_physical_ids, read_row_ids_slice
+from csv_editor.engine.overlay import EditOverlay
+from csv_editor.engine.temp_store import TempStore
+from csv_editor.engine.types import (
+    BATCH_SIZE,
+    INSERTED_ROW_BIT,
+    CancelToken,
+    ColumnRef,
+    DateConversionConfig,
+    DateOrderMode,
+    ImportColumnType,
+    ProgressCallback,
+    TableSnapshot,
+    noop_progress,
+)
+
+# ---------------------------------------------------------------------------
+# LibreOffice Calc Presets & Localized Month Names
+# ---------------------------------------------------------------------------
+
+DATE_FORMAT_PRESETS: tuple[tuple[str, str], ...] = (
+    ("31.12.1999 (TT.MM.JJJJ)", "TT.MM.JJJJ"),
+    ("31.12.99 (TT.MM.JJ)", "TT.MM.JJ"),
+    ("1999-12-31 (JJJJ-MM-TT)", "JJJJ-MM-TT"),
+    ("12/31/1999 (MM/TT/JJJJ)", "MM/TT/JJJJ"),
+    ("31/12/1999 (TT/MM/JJJJ)", "TT/MM/JJJJ"),
+    ("31.12.1999 13:37 (TT.MM.JJJJ HH:MM)", "TT.MM.JJJJ HH:MM"),
+    ("31.12.1999 13:37:00 (TT.MM.JJJJ HH:MM:SS)", "TT.MM.JJJJ HH:MM:SS"),
+    ("1999-12-31 13:37:00 (JJJJ-MM-TT HH:MM:SS)", "JJJJ-MM-TT HH:MM:SS"),
+    ("31. Dez 1999 (TT. MMM JJJJ)", "TT. MMM JJJJ"),
+    ("Dezember 1999 (MMMM JJJJ)", "MMMM JJJJ"),
+    ("Q4 1999 (Q JJJJ)", "Q JJJJ"),
+    ("KW 52 / 1999 (KW / JJJJ)", "KW / JJJJ"),
+)
+
+SOURCE_MODE_OPTIONS: tuple[tuple[str, DateOrderMode], ...] = (
+    ("Automatisch — Europa (TMJ bevorzugt)", "auto_dmy"),
+    ("Tag-Monat-Jahr (TMJ / Deutsch)", "dmy"),
+    ("Monat-Tag-Jahr (MTJ / US)", "mdy"),
+    ("Jahr-Monat-Tag (JMT / ISO)", "ymd"),
+    ("Excel-Serienzahl (z. B. 45658)", "excel_serial"),
+    ("Unix-Zeitstempel (Sek. / Millisek.)", "unix_ts"),
+    ("Benutzerdefiniertes Quellformat", "custom"),
+)
+
+IMPORT_COLUMN_TYPE_OPTIONS: tuple[tuple[str, ImportColumnType], ...] = (
+    ("Standard", "auto"),
+    ("Text", "text"),
+    ("Zahl (Auto: Ganz-/Dezimalzahl)", "number"),
+    ("Ganzzahl (Int64)", "integer"),
+    ("Dezimalzahl (Float64)", "float"),
+    ("Datum (TMJ)", "date_dmy"),
+    ("Datum (MTJ / US)", "date_mdy"),
+    ("Datum (JMT)", "date_ymd"),
+)
+
+_EN_TO_DE_MONTH_FULL: tuple[tuple[str, str], ...] = (
+    ("January", "Januar"),
+    ("February", "Februar"),
+    ("March", "März"),
+    ("May", "Mai"),
+    ("June", "Juni"),
+    ("July", "Juli"),
+    ("October", "Oktober"),
+    ("December", "Dezember"),
+)
+
+_EN_TO_DE_MONTH_ABBR: tuple[tuple[str, str], ...] = (
+    ("Mar", "Mär"),
+    ("May", "Mai"),
+    ("Oct", "Okt"),
+    ("Dec", "Dez"),
+)
+
+# Format candidate lists per source mode (longest / most specific first)
+_YMD_DATETIME_FORMATS: tuple[str, ...] = (
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y/%m/%d",
+    "%Y.%m.%d %H:%M:%S",
+    "%Y.%m.%d %H:%M",
+    "%Y.%m.%d",
+)
+
+_DMY_DATETIME_FORMATS: tuple[str, ...] = (
+    "%d.%m.%Y %H:%M:%S",
+    "%d.%m.%Y %H:%M",
+    "%d.%m.%Y",
+    "%d.%m.%y %H:%M:%S",
+    "%d.%m.%y %H:%M",
+    "%d.%m.%y",
+    "%d/%m/%Y %H:%M:%S",
+    "%d/%m/%Y %H:%M",
+    "%d/%m/%Y",
+    "%d/%m/%y",
+    "%d-%m-%Y %H:%M:%S",
+    "%d-%m-%Y %H:%M",
+    "%d-%m-%Y",
+    "%d-%m-%y",
+)
+
+_MDY_DATETIME_FORMATS: tuple[str, ...] = (
+    "%m/%d/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M",
+    "%m/%d/%Y",
+    "%m/%d/%y %H:%M",
+    "%m/%d/%y",
+    "%m-%d-%Y %H:%M:%S",
+    "%m-%d-%Y %H:%M",
+    "%m-%d-%Y",
+    "%m-%d-%y",
+    "%m.%d.%Y %H:%M:%S",
+    "%m.%d.%Y %H:%M",
+    "%m.%d.%Y",
+)
+
+_CALC_TOKEN_RE = re.compile(
+    r"(JJJJ|YYYY|JJ|YY|MMMM|MMM|MM|mm|TT|DD|HH|hh|SS|ss|WW|KW|Q)"
+)
+
+# Sentinel for quarter replacement in formatted output (not a valid strftime code)
+_QUARTER_SENTINEL = "__CSV_ED_Q__"
+
+# Regex to pre-screen non-empty strings for chronological date sort detection
+_SORT_DATE_RE = re.compile(
+    r"^(?:"
+    r"\d{1,2}\.\d{1,2}\.\d{2,4}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"|\d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{1,2}/\d{1,2}/\d{2,4}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Excel serial epoch: 1899-12-30 accounts for Excel's 1900 leap-year bug
+_EXCEL_EPOCH_US = int(
+    (datetime(1899, 12, 30) - datetime(1970, 1, 1)).total_seconds() * 1_000_000
+)
+
+
+# ---------------------------------------------------------------------------
+# LibreOffice Calc Format Pattern Translator
+# ---------------------------------------------------------------------------
+
+
+def translate_calc_date_pattern(pattern: str) -> str:
+    """Translate German/English LibreOffice Calc date format tokens to `strftime` codes.
+
+    If `pattern` already contains `%`-directives (e.g. `%d.%m.%Y`), it is returned as-is.
+    Supports:
+    - `JJJJ` / `YYYY` -> `%Y`, `JJ` / `YY` -> `%y`
+    - `MMMM` -> `%B`, `MMM` -> `%b`
+    - `MM` -> `%M` when adjacent to `:` (minutes in `HH:MM` / `MM:SS`), else `%m` (month)
+    - `mm` -> `%M` (minute)
+    - `TT` / `DD` -> `%d`
+    - `HH` / `hh` -> `%H`
+    - `SS` / `ss` -> `%S`
+    - `WW` -> `%V`, `KW` -> `KW %V` (unless `WW` is also present in the pattern)
+    - `Q` -> `Q__CSV_ED_Q__` (substituted with quarter 1..4 during formatting)
+    """
+    raw = pattern.strip()
+    if not raw:
+        return "%d.%m.%Y"
+    if "%" in raw:
+        return raw
+
+    has_ww = "WW" in raw
+
+    def _replace(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        start, end = match.span()
+        if tok in ("JJJJ", "YYYY"):
+            return "%Y"
+        if tok in ("JJ", "YY"):
+            return "%y"
+        if tok == "MMMM":
+            return "%B"
+        if tok == "MMM":
+            return "%b"
+        if tok == "MM":
+            prev_ch = raw[start - 1] if start > 0 else ""
+            next_ch = raw[end] if end < len(raw) else ""
+            if prev_ch == ":" or next_ch == ":":
+                return "%M"
+            return "%m"
+        if tok == "mm":
+            return "%M"
+        if tok in ("TT", "DD"):
+            return "%d"
+        if tok in ("HH", "hh"):
+            return "%H"
+        if tok in ("SS", "ss"):
+            return "%S"
+        if tok == "WW":
+            return "%V"
+        if tok == "KW":
+            return "KW" if has_ww else "KW %V"
+        if tok == "Q":
+            return f"Q{_QUARTER_SENTINEL}"
+        return tok
+
+    return _CALC_TOKEN_RE.sub(_replace, raw)
+
+
+# ---------------------------------------------------------------------------
+# Vectorized Polars Parsing & Formatting (Batch-Level)
+# ---------------------------------------------------------------------------
+
+
+def _clean_date_string_expr(col_expr: pl.Expr) -> pl.Expr:
+    """Trim whitespace, strip trailing ISO timezone / fractional seconds, map empty to null."""
+    cleaned = col_expr.cast(pl.String).str.strip_chars()
+    cleaned = cleaned.str.replace(r"(\d{2}:\d{2}:\d{2})\.\d+", "$1")
+    cleaned = cleaned.str.replace(r"(\d{2}:\d{2}(?::\d{2})?)(?:[Zz]|[+-]\d{2}:?\d{2})$", "$1")
+    return pl.when(cleaned.str.len_chars() == 0).then(None).otherwise(cleaned)
+
+
+def _coalesce_datetime_formats(
+    cleaned: pl.Expr,
+    formats: tuple[str, ...],
+    *,
+    include_compact_ymd: bool = False,
+) -> pl.Expr:
+    """Build a single `pl.coalesce(...)` expression across candidate `strftime` formats."""
+    exprs: list[pl.Expr] = [
+        cleaned.str.to_datetime(fmt, strict=False, time_unit="us") for fmt in formats
+    ]
+    if include_compact_ymd:
+        exprs.append(
+            pl.when(cleaned.str.contains(r"^\d{8}$"))
+            .then(cleaned.str.to_date("%Y%m%d", strict=False).cast(pl.Datetime("us")))
+            .otherwise(None)
+        )
+    return pl.coalesce(exprs)
+
+
+def build_parse_datetime_expr(
+    col_name: str,
+    source_mode: DateOrderMode = "auto_dmy",
+    custom_source_format: str = "",
+) -> pl.Expr:
+    """Build a vectorized Polars expression parsing `col_name` into `pl.Datetime('us')`."""
+    cleaned = _clean_date_string_expr(pl.col(col_name))
+
+    if source_mode == "dmy":
+        return _coalesce_datetime_formats(cleaned, _DMY_DATETIME_FORMATS)
+
+    if source_mode == "mdy":
+        return _coalesce_datetime_formats(cleaned, _MDY_DATETIME_FORMATS)
+
+    if source_mode == "ymd":
+        return _coalesce_datetime_formats(
+            cleaned, _YMD_DATETIME_FORMATS, include_compact_ymd=True
+        )
+
+    if source_mode == "auto_dmy":
+        return _coalesce_datetime_formats(
+            cleaned,
+            _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
+            include_compact_ymd=True,
+        )
+
+    if source_mode == "excel_serial":
+        num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
+        valid = pl.when((num >= 1.0) & (num <= 2_958_465.0)).then(num).otherwise(None)
+        epoch_us = (
+            pl.lit(_EXCEL_EPOCH_US, dtype=pl.Int64)
+            + (valid * 86_400_000_000.0).round(0).cast(pl.Int64)
+        )
+        return epoch_us.cast(pl.Datetime("us"))
+
+    if source_mode == "unix_ts":
+        num = cleaned.str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
+        # Timestamps >= 1e11 are treated as milliseconds; smaller ones as seconds
+        us_val = (
+            pl.when(num.abs() >= 100_000_000_000.0)
+            .then((num * 1_000.0).round(0).cast(pl.Int64))
+            .otherwise((num * 1_000_000.0).round(0).cast(pl.Int64))
+        )
+        return us_val.cast(pl.Datetime("us"))
+
+    if source_mode == "custom":
+        fmt = translate_calc_date_pattern(custom_source_format)
+        dt_expr = cleaned.str.to_datetime(fmt, strict=False, time_unit="us")
+        d_expr = cleaned.str.to_date(fmt, strict=False).cast(pl.Datetime("us"))
+        return pl.coalesce([dt_expr, d_expr])
+
+    return _coalesce_datetime_formats(
+        cleaned,
+        _YMD_DATETIME_FORMATS + _DMY_DATETIME_FORMATS + _MDY_DATETIME_FORMATS,
+        include_compact_ymd=True,
+    )
+
+
+def format_datetime_expr(
+    dt_expr: pl.Expr,
+    target_format: str = "TT.MM.JJJJ",
+    locale: Literal["de", "en"] = "de",
+) -> pl.Expr:
+    """Format a `pl.Datetime` expression using Calc or `strftime` format patterns."""
+    strftime_fmt = translate_calc_date_pattern(target_format)
+    formatted = dt_expr.dt.strftime(strftime_fmt)
+
+    if _QUARTER_SENTINEL in strftime_fmt:
+        q_str = dt_expr.dt.quarter().cast(pl.String)
+        parts = strftime_fmt.split(_QUARTER_SENTINEL)
+        # Reconstruct formatted string with vectorized quarter number
+        expr_parts: list[pl.Expr] = []
+        for idx, part in enumerate(parts):
+            if part:
+                expr_parts.append(dt_expr.dt.strftime(part))
+            if idx < len(parts) - 1:
+                expr_parts.append(q_str)
+        formatted = pl.concat_str(expr_parts) if len(expr_parts) > 1 else expr_parts[0]
+
+    if locale == "de":
+        if "%B" in strftime_fmt:
+            for en_name, de_name in _EN_TO_DE_MONTH_FULL:
+                formatted = formatted.str.replace_all(en_name, de_name, literal=True)
+        if "%b" in strftime_fmt:
+            for en_abbr, de_abbr in _EN_TO_DE_MONTH_ABBR:
+                formatted = formatted.str.replace_all(en_abbr, de_abbr, literal=True)
+
+    return formatted
+
+
+def convert_series_date_format(
+    series: pl.Series,
+    *,
+    source_mode: DateOrderMode = "auto_dmy",
+    custom_source_format: str = "",
+    target_format: str = "TT.MM.JJJJ",
+    locale: Literal["de", "en"] = "de",
+    keep_unparsed: bool = True,
+) -> tuple[pl.Series, int]:
+    """Convert a single Polars Series batch to the target date string format.
+
+    Returns `(converted_series, changed_count)`.
+    Empty / null cells remain null/empty; unparsable text stays untouched when
+    `keep_unparsed=True`.
+    """
+    col_name = series.name or "_v"
+    df = pl.DataFrame({col_name: series})
+    orig_str = pl.col(col_name).cast(pl.String)
+
+    if series.dtype in (pl.Date, pl.Datetime) or isinstance(series.dtype, pl.Datetime):
+        dt_expr = pl.col(col_name).cast(pl.Datetime("us"))
+    else:
+        dt_expr = build_parse_datetime_expr(col_name, source_mode, custom_source_format)
+
+    formatted = format_datetime_expr(dt_expr, target_format=target_format, locale=locale)
+
+    if keep_unparsed:
+        out_expr = pl.coalesce([formatted, orig_str]).alias(col_name)
+    else:
+        out_expr = formatted.alias(col_name)
+
+    changed_expr = (
+        formatted.is_not_null() & (formatted != orig_str.fill_null(""))
+    ).sum().alias("_changed")
+
+    res = df.select([out_expr, changed_expr])
+    out_series = res.get_column(col_name)
+    changed_count = int(res.get_column("_changed")[0] or 0)
+    return out_series, changed_count
+
+
+def import_column_type_to_date_mode(col_type: ImportColumnType) -> DateOrderMode | None:
+    """Map an `ImportColumnType` to its corresponding `DateOrderMode`, or `None`."""
+    mapping: dict[ImportColumnType, DateOrderMode] = {
+        "date_dmy": "dmy",
+        "date_mdy": "mdy",
+        "date_ymd": "ymd",
+    }
+    return mapping.get(col_type)
+
+
+def convert_single_date_value(
+    value: Any,
+    *,
+    source_mode: DateOrderMode = "auto_dmy",
+    custom_source_format: str = "",
+    target_format: str = "TT.MM.JJJJ",
+    locale: Literal["de", "en"] = "de",
+    keep_unparsed: bool = True,
+) -> Any:
+    """Convert a single scalar cell value (used for inserted overlay rows)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return value
+    s = pl.Series("_v", [str(value)], dtype=pl.String)
+    out, _ = convert_series_date_format(
+        s,
+        source_mode=source_mode,
+        custom_source_format=custom_source_format,
+        target_format=target_format,
+        locale=locale,
+        keep_unparsed=keep_unparsed,
+    )
+    return out[0]
+
+
+# ---------------------------------------------------------------------------
+# Chronological Date Detection for Sorting
+# ---------------------------------------------------------------------------
+
+
+def detect_date_sort_mode(sample_values: list[str]) -> DateOrderMode | None:
+    """Detect whether a sample of non-empty string values represents chronological dates.
+
+    Returns a `DateOrderMode` (`"dmy"` or `"ymd"`) if at least 70% of non-empty sample
+    values match a recognized date/datetime format, otherwise `None`.
+    """
+    non_empty = [v.strip() for v in sample_values if v and v.strip()]
+    if not non_empty:
+        return None
+
+    matched = [v for v in non_empty if _SORT_DATE_RE.match(v)]
+    if len(matched) / len(non_empty) < 0.7:
+        return None
+
+    # Validate that Polars can actually parse >= 70% of the sample as real dates
+    s = pl.Series("_s", non_empty, dtype=pl.String)
+    parsed = pl.DataFrame({"_s": s}).select(
+        build_parse_datetime_expr("_s", "auto_dmy").alias("_dt")
+    ).get_column("_dt")
+    valid_count = int(parsed.is_not_null().sum())
+    if valid_count / len(non_empty) < 0.7:
+        return None
+    return "auto_dmy"
+
+
+def parse_series_to_sort_timestamp(
+    series: pl.Series, mode: DateOrderMode = "auto_dmy"
+) -> pl.Series:
+    """Convert a string Series batch to nullable Int64 epoch-microseconds for chronological sort."""
+    col_name = series.name or "_s"
+    dt_expr = build_parse_datetime_expr(col_name, mode)
+    return (
+        pl.DataFrame({col_name: series})
+        .select(dt_expr.dt.epoch("us").alias(col_name))
+        .get_column(col_name)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Preview & Out-of-Core Snapshot Operation
+# ---------------------------------------------------------------------------
+
+
+def preview_date_conversion_from_snapshot(
+    snapshot: TableSnapshot,
+    temp_store: TempStore,
+    overlay: Mapping[str, Mapping[int, Any]],
+    config: DateConversionConfig,
+    max_samples: int = 20,
+) -> list[tuple[Any, Any]]:
+    """Collect up to `max_samples` non-empty `(original, converted)` pairs for live preview."""
+    if not config.col_ids or snapshot.visible_rows == 0:
+        return []
+
+    col_by_id = {c.col_id: c for c in snapshot.columns}
+    target_col = col_by_id.get(config.col_ids[0])
+    if target_col is None:
+        return []
+
+    samples: list[Any] = []
+    seen: set[str] = set()
+    row_ids_path = (
+        snapshot.view_row_ids_path
+        if snapshot.view_row_ids_path is not None
+        else snapshot.base_row_ids_path
+    )
+
+    scan_limit = min(snapshot.visible_rows, 2_000)
+    offset = 0
+    chunk = 256
+    while offset < scan_limit and len(samples) < max_samples:
+        take = min(chunk, scan_limit - offset)
+        if row_ids_path is not None:
+            phys_ids: Any = read_row_ids_slice(row_ids_path, offset, take, temp_store)
+        else:
+            phys_ids = range(offset, offset + take)
+
+        data = read_columns_for_physical_ids(
+            [target_col], phys_ids, temp_store, overlay=overlay
+        )
+        for val in data.get(target_col.col_id, []):
+            if val is None:
+                continue
+            s_val = str(val).strip()
+            if not s_val or s_val in seen:
+                continue
+            seen.add(s_val)
+            samples.append(val)
+            if len(samples) >= max_samples:
+                break
+        offset += take
+
+    if not samples:
+        return []
+
+    in_series = pl.Series("_p", [str(v) for v in samples], dtype=pl.String)
+    out_series, _ = convert_series_date_format(
+        in_series,
+        source_mode=config.source_mode,
+        custom_source_format=config.custom_source_format,
+        target_format=config.target_format,
+        locale=config.locale,
+        keep_unparsed=config.keep_unparsed,
+    )
+    return list(zip(samples, out_series.to_list(), strict=True))
+
+
+def apply_date_conversion_op(
+    snapshot: TableSnapshot,
+    temp_store: TempStore,
+    overlay: EditOverlay,
+    config: DateConversionConfig,
+    progress: ProgressCallback = noop_progress,
+    cancel: CancelToken | None = None,
+) -> tuple[TableSnapshot, EditOverlay, int]:
+    """Stream-convert one or more columns to the target date format into new sidecar IPC files.
+
+    Returns `(new_snapshot, new_overlay, total_changed_cells)`.
+    """
+    target_set_ids = [
+        cid for cid in config.col_ids if any(c.col_id == cid for c in snapshot.columns)
+    ]
+    if not target_set_ids:
+        return snapshot, overlay, 0
+
+    phys_count = snapshot.physical_row_count
+    num_batches = (phys_count + BATCH_SIZE - 1) // BATCH_SIZE if phys_count > 0 else 0
+
+    live_phys_mask = None
+    live_inserted_set: set[int] | None = None
+    if snapshot.base_row_ids_path is not None:
+        from csv_editor.engine.operations import _build_pid_membership
+
+        live_phys_mask, live_inserted_set = _build_pid_membership(
+            snapshot.base_row_ids_path,
+            snapshot.total_rows,
+            phys_count,
+            temp_store,
+            cancel=cancel,
+        )
+
+    existing_col_ids = {c.col_id for c in snapshot.columns}
+    existing_names = {c.name for c in snapshot.columns}
+
+    def _alloc_col_id(base_id: str) -> str:
+        idx = 1
+        while True:
+            cand = f"{base_id}_dt{idx}"
+            if cand not in existing_col_ids:
+                existing_col_ids.add(cand)
+                return cand
+            idx += 1
+
+    def _alloc_col_name(base_name: str, requested: str | None) -> str:
+        cand = (requested or "").strip() or f"{base_name}_datum"
+        if cand not in existing_names:
+            existing_names.add(cand)
+            return cand
+        idx = 2
+        while True:
+            cand_n = f"{cand}_{idx}"
+            if cand_n not in existing_names:
+                existing_names.add(cand_n)
+                return cand_n
+            idx += 1
+
+    updated_cols: list[ColumnRef] = []
+    cur_overlay = overlay
+    processed_cols = 0
+    total_changed = 0
+
+    progress(0, "Konvertiere Datumsformate...")
+
+    for col in snapshot.columns:
+        if col.col_id not in target_set_ids:
+            updated_cols.append(col)
+            continue
+
+        col_edits = cur_overlay.get(col.col_id) or {}
+        edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
+        inserted_updates: dict[int, Any] = {}
+
+        for pid, val in col_edits.items():
+            if 0 <= pid < phys_count:
+                b_idx = pid // BATCH_SIZE
+                b_off = pid % BATCH_SIZE
+                bucket = edits_by_batch.get(b_idx)
+                if bucket is None:
+                    edits_by_batch[b_idx] = [(b_off, val)]
+                else:
+                    bucket.append((b_off, val))
+            elif pid >= INSERTED_ROW_BIT:
+                conv_ins = convert_single_date_value(
+                    val,
+                    source_mode=config.source_mode,
+                    custom_source_format=config.custom_source_format,
+                    target_format=config.target_format,
+                    locale=config.locale,
+                    keep_unparsed=config.keep_unparsed,
+                )
+                if conv_ins != val and (
+                    live_inserted_set is None or pid in live_inserted_set
+                ):
+                    total_changed += 1
+                inserted_updates[pid] = conv_ins
+
+        new_col_id = col.col_id if config.in_place else _alloc_col_id(col.col_id)
+        requested_name = config.new_col_name if len(target_set_ids) == 1 else None
+        new_col_name = (
+            col.name if config.in_place else _alloc_col_name(col.name, requested_name)
+        )
+        physical_name = (col.physical_name or col.col_id) if config.in_place else new_col_id
+
+        sidecar_path: Any = None
+        if phys_count > 0:
+            schema = pa.schema([pa.field(physical_name, pa.string())])
+            sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
+            src_reader = (
+                temp_store.open_reader(col.ipc_path) if col.ipc_path is not None else None
+            )
+            src_col_idx = (
+                src_reader.schema.get_field_index(col.physical_name)
+                if src_reader is not None
+                else -1
+            )
+
+            with temp_store.create_writer(sidecar_path, schema) as writer:
+                for b_idx in range(num_batches):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+
+                    expected_rows = min(BATCH_SIZE, phys_count - b_idx * BATCH_SIZE)
+                    batch_edits = edits_by_batch.get(b_idx)
+
+                    if (
+                        src_reader is not None
+                        and col.ipc_path is not None
+                        and src_col_idx >= 0
+                        and b_idx < src_reader.num_record_batches
+                    ):
+                        src_col = temp_store.get_column_batch(
+                            col.ipc_path, b_idx, col.physical_name
+                        )
+                        if len(src_col) > expected_rows:
+                            src_col = src_col.slice(0, expected_rows)
+                        if batch_edits or len(src_col) < expected_rows:
+                            vals = src_col.to_pylist()
+                            if len(vals) < expected_rows:
+                                vals.extend([None] * (expected_rows - len(vals)))
+                            if batch_edits:
+                                for b_off, edit_val in batch_edits:
+                                    if 0 <= b_off < expected_rows:
+                                        vals[b_off] = edit_val
+                            in_series = pl.Series(
+                                physical_name,
+                                [None if v is None else str(v) for v in vals],
+                                dtype=pl.String,
+                            )
+                        else:
+                            in_series = pl.from_arrow(src_col)
+                            if not isinstance(in_series, pl.Series):
+                                in_series = pl.Series(physical_name, src_col.to_pylist())
+                            in_series = in_series.rename(physical_name)
+                    else:
+                        vals = [None] * expected_rows
+                        if batch_edits:
+                            for b_off, edit_val in batch_edits:
+                                if 0 <= b_off < expected_rows:
+                                    vals[b_off] = edit_val
+                        in_series = pl.Series(
+                            physical_name,
+                            [None if v is None else str(v) for v in vals],
+                            dtype=pl.String,
+                        )
+
+                    out_series, batch_changed = convert_series_date_format(
+                        in_series,
+                        source_mode=config.source_mode,
+                        custom_source_format=config.custom_source_format,
+                        target_format=config.target_format,
+                        locale=config.locale,
+                        keep_unparsed=config.keep_unparsed,
+                    )
+                    if live_phys_mask is not None:
+                        b_start = b_idx * BATCH_SIZE
+                        sub_live = live_phys_mask[b_start : b_start + expected_rows]
+                        orig_s = in_series.cast(pl.String).fill_null("")
+                        conv_s = out_series.cast(pl.String)
+                        changed_mask = conv_s.is_not_null() & (conv_s != orig_s)
+                        total_changed += int(
+                            changed_mask.filter(pl.Series("_m", sub_live)).sum() or 0
+                        )
+                    else:
+                        total_changed += batch_changed
+
+                    out_arrow = out_series.cast(pl.String).to_arrow()
+                    if isinstance(out_arrow, pa.ChunkedArray):
+                        out_arrow = out_arrow.combine_chunks()
+                    writer.write_batch(pa.RecordBatch.from_arrays([out_arrow], schema=schema))
+
+                    done_units = processed_cols * max(1, num_batches) + (b_idx + 1)
+                    total_units = len(target_set_ids) * max(1, num_batches)
+                    pct = min(99, int((done_units * 100) // total_units))
+                    progress(
+                        pct,
+                        f"Datumsformat umstellen ({col.name}: Batch {b_idx + 1}/{num_batches})...",
+                    )
+
+        new_col = ColumnRef(
+            col_id=new_col_id,
+            name=new_col_name,
+            ipc_path=sidecar_path,
+            physical_name=physical_name,
+            dtype=pl.String(),
+        )
+
+        if config.in_place:
+            updated_cols.append(new_col)
+            cur_overlay = cur_overlay.without_columns([col.col_id])
+            if inserted_updates:
+                cur_overlay = cur_overlay.with_edits({col.col_id: inserted_updates})
+        else:
+            updated_cols.append(col)
+            updated_cols.append(new_col)
+            if inserted_updates:
+                cur_overlay = cur_overlay.with_edits({new_col_id: inserted_updates})
+
+        processed_cols += 1
+
+    desc = (
+        f"Datumsformat umgestellt ({config.target_format}, {total_changed:,} Zellen)"
+        if len(target_set_ids) == 1
+        else f"Datumsformat in {len(target_set_ids)} Spalten umgestellt ({config.target_format})"
+    )
+    new_snap = TableSnapshot(
+        description=desc,
+        physical_row_count=snapshot.physical_row_count,
+        columns=tuple(updated_cols),
+        base_row_ids_path=snapshot.base_row_ids_path,
+        total_rows=snapshot.total_rows,
+        view_row_ids_path=snapshot.view_row_ids_path,
+        visible_rows=snapshot.visible_rows,
+        active_filters=snapshot.active_filters,
+        active_sorts=snapshot.active_sorts,
+        overlay_version=snapshot.overlay_version,
+    )
+    progress(100, desc)
+    return new_snap, cur_overlay, total_changed

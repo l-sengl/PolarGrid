@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "csv-editor"
+version = "0.1.0"
+description = "High-Performance CSV Editor (LibreOffice Calc Alternative for 1M–10M+ Rows)"
+readme = "IMPLEMENTATION_PLAN.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7.0",
+    "polars>=1.20.0",
+    "pyarrow>=17.0.0",
+    "numpy>=1.26.0",
+    "charset-normalizer>=3.3.0",
+    "psutil>=6.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-qt>=4.4.0",
+    "ruff>=0.6.0",
+    "pyinstaller>=6.10.0",
+]
+
+[project.scripts]
+csv-editor = "csv_editor.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/csv_editor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+qt_api = "pyside6"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

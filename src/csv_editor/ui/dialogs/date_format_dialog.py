@@ -1,0 +1,308 @@
+"""LibreOffice Calc-inspired 'Datumsformat umstellen' dialog (Shortcut: Ctrl+1)."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QRadioButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from csv_editor.engine.csv_engine import CsvEngine
+from csv_editor.engine.dates import DATE_FORMAT_PRESETS, SOURCE_MODE_OPTIONS
+from csv_editor.engine.types import (
+    ColumnRef,
+    DateConversionConfig,
+    DateOrderMode,
+    excel_col_name,
+)
+
+
+class DateFormatDialog(QDialog):
+    """Dialog for converting column date/datetime formats with live 20-row preview."""
+
+    def __init__(
+        self,
+        engine: CsvEngine,
+        columns: tuple[ColumnRef, ...],
+        initial_col_ids: list[str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._engine = engine
+        self._columns = columns
+        self._initial_col_ids = [
+            cid for cid in (initial_col_ids or []) if any(c.col_id == cid for c in columns)
+        ]
+        if not self._initial_col_ids and columns:
+            self._initial_col_ids = [columns[0].col_id]
+        self._syncing_preset = False
+
+        self.setWindowTitle("Datumsformat umstellen (Strg+1)")
+        self.resize(820, 560)
+
+        self._build_ui()
+        self._refresh_preview()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+
+        # --- Left pane: Source & Target Format Controls ---
+        left_widget = QWidget(self)
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        left_layout.setSpacing(8)
+
+        # Column & Source Interpretation
+        src_group = QGroupBox("Quelle && Spalte", left_widget)
+        src_form = QFormLayout(src_group)
+
+        self.column_combo = QComboBox(src_group)
+        if len(self._initial_col_ids) > 1:
+            self.column_combo.addItem(
+                f"Alle {len(self._initial_col_ids)} ausgewählten Spalten",
+                "__multi__",
+            )
+        for idx, col in enumerate(self._columns):
+            self.column_combo.addItem(f"{excel_col_name(idx)}: {col.name}", col.col_id)
+
+        if len(self._initial_col_ids) == 1:
+            found = self.column_combo.findData(self._initial_col_ids[0])
+            if found >= 0:
+                self.column_combo.setCurrentIndex(found)
+        src_form.addRow("Spalte:", self.column_combo)
+
+        self.source_mode_combo = QComboBox(src_group)
+        for label, mode in SOURCE_MODE_OPTIONS:
+            self.source_mode_combo.addItem(label, mode)
+        src_form.addRow("Quellformat:", self.source_mode_combo)
+
+        self.custom_source_edit = QLineEdit(src_group)
+        self.custom_source_edit.setPlaceholderText("z. B. TT.MM.JJJJ oder %d/%m/%Y")
+        self.custom_source_edit.setEnabled(False)
+        src_form.addRow("Eigenes Quellmuster:", self.custom_source_edit)
+
+        left_layout.addWidget(src_group)
+
+        # Target Format Presets + Code
+        tgt_group = QGroupBox("Zielformat (LibreOffice-Calc-Codes)", left_widget)
+        tgt_layout = QVBoxLayout(tgt_group)
+
+        self.preset_list = QListWidget(tgt_group)
+        self.preset_list.setMinimumHeight(140)
+        for label, pattern in DATE_FORMAT_PRESETS:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, pattern)
+            self.preset_list.addItem(item)
+        self.preset_list.setCurrentRow(0)
+        tgt_layout.addWidget(self.preset_list, 1)
+
+        code_form = QFormLayout()
+        self.target_format_edit = QLineEdit(tgt_group)
+        self.target_format_edit.setText("TT.MM.JJJJ")
+        self.target_format_edit.setPlaceholderText(
+            "z. B. TT.MM.JJJJ, JJJJ-MM-TT, TT.MM.JJJJ HH:MM:SS, %d.%m.%Y"
+        )
+        code_form.addRow("Formatcode:", self.target_format_edit)
+
+        self.locale_combo = QComboBox(tgt_group)
+        self.locale_combo.addItem("Deutsch (Januar, März, Dez)", "de")
+        self.locale_combo.addItem("Englisch (January, Mar, Dec)", "en")
+        code_form.addRow("Monatsnamen:", self.locale_combo)
+        tgt_layout.addLayout(code_form)
+
+        left_layout.addWidget(tgt_group, 1)
+
+        # Options: keep unparsed & overwrite vs new column
+        opt_group = QGroupBox("Optionen", left_widget)
+        opt_layout = QVBoxLayout(opt_group)
+
+        self.keep_unparsed_check = QCheckBox(
+            "Nicht erkannte Texte unverändert lassen (empfohlen)", opt_group
+        )
+        self.keep_unparsed_check.setChecked(True)
+        opt_layout.addWidget(self.keep_unparsed_check)
+
+        mode_row = QHBoxLayout()
+        self.in_place_radio = QRadioButton("Spalte überschreiben", opt_group)
+        self.new_col_radio = QRadioButton("Neue Spalte:", opt_group)
+        self.in_place_radio.setChecked(True)
+        self.new_col_name_edit = QLineEdit(opt_group)
+        self.new_col_name_edit.setPlaceholderText("Optionaler Spaltenname")
+        self.new_col_name_edit.setEnabled(False)
+        mode_row.addWidget(self.in_place_radio)
+        mode_row.addWidget(self.new_col_radio)
+        mode_row.addWidget(self.new_col_name_edit, 1)
+        opt_layout.addLayout(mode_row)
+
+        left_layout.addWidget(opt_group)
+        splitter.addWidget(left_widget)
+
+        # --- Right pane: Live 20-Row Preview ---
+        right_widget = QWidget(self)
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(6, 0, 0, 0)
+
+        self.preview_info_label = QLabel(
+            "<b>Live-Vorschau (bis zu 20 Beispielwerte):</b>", right_widget
+        )
+        right_layout.addWidget(self.preview_info_label)
+
+        self.preview_table = QTableWidget(right_widget)
+        self.preview_table.setColumnCount(2)
+        self.preview_table.setHorizontalHeaderLabels(["Original", "Formatiert"])
+        self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_table.setAlternatingRowColors(True)
+        self.preview_table.setWordWrap(False)
+        vh = self.preview_table.verticalHeader()
+        vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        vh.setDefaultSectionSize(22)
+        hh = self.preview_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        right_layout.addWidget(self.preview_table, 1)
+
+        splitter.addWidget(right_widget)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        root.addWidget(splitter, 1)
+
+        # Dialog buttons
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Anwenden")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Abbrechen")
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        # Signals
+        self.column_combo.currentIndexChanged.connect(self._refresh_preview)
+        self.source_mode_combo.currentIndexChanged.connect(self._on_source_mode_changed)
+        self.custom_source_edit.textChanged.connect(self._refresh_preview)
+        self.preset_list.currentItemChanged.connect(self._on_preset_selected)
+        self.target_format_edit.textChanged.connect(self._refresh_preview)
+        self.locale_combo.currentIndexChanged.connect(self._refresh_preview)
+        self.keep_unparsed_check.toggled.connect(self._refresh_preview)
+        self.new_col_radio.toggled.connect(self.new_col_name_edit.setEnabled)
+
+    def _on_source_mode_changed(self) -> None:
+        is_custom = self.source_mode_combo.currentData() == "custom"
+        self.custom_source_edit.setEnabled(is_custom)
+        if is_custom:
+            self.custom_source_edit.setFocus()
+        self._refresh_preview()
+
+    def _on_preset_selected(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if current is None:
+            return
+        pattern = str(current.data(Qt.ItemDataRole.UserRole) or "")
+        if not pattern:
+            return
+        self._syncing_preset = True
+        try:
+            self.target_format_edit.setText(pattern)
+        finally:
+            self._syncing_preset = False
+        self._refresh_preview()
+
+    def _selected_col_ids(self) -> list[str]:
+        data = self.column_combo.currentData()
+        if data == "__multi__":
+            return list(self._initial_col_ids)
+        if data:
+            return [str(data)]
+        return []
+
+    def get_config(self) -> DateConversionConfig:
+        """Build a `DateConversionConfig` from the current dialog controls."""
+        source_mode: DateOrderMode = self.source_mode_combo.currentData() or "auto_dmy"
+        locale: Literal["de", "en"] = self.locale_combo.currentData() or "de"
+        in_place = self.in_place_radio.isChecked()
+        new_name = self.new_col_name_edit.text().strip() or None
+        return DateConversionConfig(
+            col_ids=self._selected_col_ids(),
+            source_mode=source_mode,
+            custom_source_format=self.custom_source_edit.text().strip(),
+            target_format=self.target_format_edit.text().strip() or "TT.MM.JJJJ",
+            locale=locale,
+            keep_unparsed=self.keep_unparsed_check.isChecked(),
+            in_place=in_place,
+            new_col_name=None if in_place else new_name,
+        )
+
+    def _refresh_preview(self) -> None:
+        cfg = self.get_config()
+        if not cfg.col_ids:
+            self.preview_table.setRowCount(0)
+            return
+
+        try:
+            pairs = self._engine.preview_date_conversion(cfg, max_samples=20)
+        except Exception as exc:  # noqa: BLE001
+            self.preview_info_label.setText(f"<b>Vorschau-Hinweis:</b> {exc}")
+            self.preview_table.setRowCount(0)
+            return
+
+        changed = sum(1 for orig, conv in pairs if str(orig) != str(conv))
+        self.preview_info_label.setText(
+            f"<b>Live-Vorschau:</b> {changed} von {len(pairs)} Beispielen geändert"
+        )
+        self.preview_table.setRowCount(len(pairs))
+        bold_font = QFont(self.preview_table.font())
+        bold_font.setBold(True)
+
+        for row_idx, (orig, conv) in enumerate(pairs):
+            orig_str = "" if orig is None else str(orig)
+            conv_str = "" if conv is None else str(conv)
+            orig_item = QTableWidgetItem(orig_str)
+            conv_item = QTableWidgetItem(conv_str)
+            if conv_str != orig_str:
+                conv_item.setFont(bold_font)
+            self.preview_table.setItem(row_idx, 0, orig_item)
+            self.preview_table.setItem(row_idx, 1, conv_item)
+
+    def _validate_and_accept(self) -> None:
+        cfg = self.get_config()
+        if not cfg.col_ids:
+            QMessageBox.warning(self, "Keine Spalte", "Bitte wählen Sie mindestens eine Spalte.")
+            return
+        if cfg.source_mode == "custom" and not cfg.custom_source_format:
+            QMessageBox.warning(
+                self,
+                "Quellmuster fehlt",
+                "Bitte geben Sie ein eigenes Quellformat an (z. B. TT.MM.JJJJ).",
+            )
+            return
+        self.accept()

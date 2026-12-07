@@ -1,0 +1,33 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments & build artifacts
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Generated synthetic test CSVs & temporary Arrow IPC files
+*.csv
+*.arrow
+*.ipc
+*.part
+!tests/fixtures/*.csv
+
+# Local test artifacts & sample data
+test_artifacts/
+test_data/
+
+# LibreOffice lockfiles
+.~lock.*#
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

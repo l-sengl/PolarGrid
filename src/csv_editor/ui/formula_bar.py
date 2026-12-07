@@ -1,0 +1,89 @@
+"""LibreOffice Calc-style Formula Bar: [Cell Address] [fx | py] [Input]."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QWidget,
+)
+
+from csv_editor.engine.types import excel_col_name
+
+
+class FormulaBar(QWidget):
+    """Formula bar above the spreadsheet grid for editing values, Calc formulas, or Python."""
+
+    # (mode: 'fx' | 'py', text: str)
+    commit_requested = Signal(str, str)
+    open_python_dialog_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(6)
+
+        self.address_label = QLabel("—", self)
+        self.address_label.setFixedWidth(72)
+        self.address_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.address_label.setStyleSheet(
+            "QLabel { border: 1px solid palette(mid); border-radius: 3px; "
+            "background-color: palette(base); font-weight: bold; padding: 2px; }"
+        )
+
+        self.mode_combo = QComboBox(self)
+        self.mode_combo.addItem("fx Formel", "fx")
+        self.mode_combo.addItem("py Python", "py")
+        self.mode_combo.setFixedWidth(96)
+        self.mode_combo.currentIndexChanged.connect(self._update_placeholder)
+
+        self.input_edit = QLineEdit(self)
+        self.input_edit.returnPressed.connect(self._on_commit)
+
+        self.apply_btn = QPushButton("✓", self)
+        self.apply_btn.setFixedWidth(28)
+        self.apply_btn.setToolTip("Übernehmen (Enter)")
+        self.apply_btn.clicked.connect(self._on_commit)
+
+        self.calc_dialog_btn = QPushButton("Spalte berechnen...", self)
+        self.calc_dialog_btn.setToolTip("Berechnete Spalte / Python-Transformation (Ctrl+E)")
+        self.calc_dialog_btn.clicked.connect(self.open_python_dialog_requested)
+
+        layout.addWidget(self.address_label)
+        layout.addWidget(self.mode_combo)
+        layout.addWidget(self.input_edit, 1)
+        layout.addWidget(self.apply_btn)
+        layout.addWidget(self.calc_dialog_btn)
+
+        self._update_placeholder()
+
+    @property
+    def current_mode(self) -> str:
+        return str(self.mode_combo.currentData())
+
+    def set_cell_context(self, row: int, col: int, display_or_formula: str) -> None:
+        """Update the cell address badge and input field when the active cell changes."""
+        if row < 0 or col < 0:
+            self.address_label.setText("—")
+            self.input_edit.setText("")
+            return
+        self.address_label.setText(f"{excel_col_name(col)}{row + 1}")
+        self.input_edit.setText(display_or_formula)
+
+    def _update_placeholder(self) -> None:
+        if self.current_mode == "py":
+            self.input_edit.setPlaceholderText(
+                'Python-Spaltenausdruck (z.B. f"{row[\'A\']}_{row[\'B\']}" oder Ctrl+E)...'
+            )
+        else:
+            self.input_edit.setPlaceholderText(
+                "Wert oder Calc-Formel eingeben (z.B. =WENN(B1>100; RUNDEN(B1*1.19; 2); 0))..."
+            )
+
+    def _on_commit(self) -> None:
+        self.commit_requested.emit(self.current_mode, self.input_edit.text())

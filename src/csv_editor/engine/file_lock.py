@@ -1,0 +1,356 @@
+"""Cooperative LibreOffice-style lockfiles and external-modification fingerprints.
+
+100% Qt-free engine module for safe multi-instance CSV access on local disks and
+network shares (SMB / AWS WorkSpaces).
+"""
+
+from __future__ import annotations
+
+import atexit
+import datetime
+import getpass
+import json
+import os
+import socket
+import time
+import uuid
+import weakref
+from dataclasses import dataclass
+from pathlib import Path
+
+import psutil
+
+DEFAULT_STALE_HEARTBEAT_SECONDS: float = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class FileLockInfo:
+    """Metadata stored inside `.~csv_editor.<filename>.lock#`."""
+
+    owner_user: str
+    hostname: str
+    pid: int
+    acquired_at: str
+    heartbeat_at: float
+    lock_path: Path
+    token: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FileFingerprint:
+    """Lightweight disk state fingerprint used to detect external modifications."""
+
+    mtime_ns: int
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class LockAcquireResult:
+    """Outcome of `DocumentLockManager.acquire(...)`."""
+
+    acquired: bool
+    conflict: FileLockInfo | None = None
+    read_only_dir: bool = False
+    lock_path: Path | None = None
+
+
+def lock_path_for(csv_path: Path) -> Path:
+    """Return the hidden LibreOffice-style lockfile path adjacent to `csv_path`."""
+    resolved = Path(csv_path)
+    return resolved.parent / f".~csv_editor.{resolved.name}.lock#"
+
+
+def capture_file_fingerprint(path: Path | None) -> FileFingerprint | None:
+    """Capture `(st_mtime_ns, st_size)` for `path`, or `None` if it does not exist."""
+    if path is None:
+        return None
+    try:
+        st = Path(path).stat()
+        return FileFingerprint(mtime_ns=st.st_mtime_ns, size_bytes=st.st_size)
+    except OSError:
+        return None
+
+
+def has_external_modification(
+    path: Path | None,
+    expected_fp: FileFingerprint | None,
+) -> bool:
+    """Return True if `path` on disk changed since `expected_fp` was captured."""
+    if path is None or expected_fp is None:
+        return False
+    current = capture_file_fingerprint(path)
+    if current is None:
+        # File was deleted or moved externally since opening
+        return True
+    return (
+        current.mtime_ns != expected_fp.mtime_ns
+        or current.size_bytes != expected_fp.size_bytes
+    )
+
+
+def _current_user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return os.environ.get("USER") or os.environ.get("USERNAME") or "unknown"
+
+
+def _current_hostname() -> str:
+    try:
+        return socket.gethostname()
+    except Exception:  # noqa: BLE001
+        return "localhost"
+
+
+def _read_lock_info(lock_path: Path) -> FileLockInfo | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        return FileLockInfo(
+            owner_user=str(data.get("owner_user", "unknown")),
+            hostname=str(data.get("hostname", "unknown")),
+            pid=int(data.get("pid", -1)),
+            acquired_at=str(data.get("acquired_at", "")),
+            heartbeat_at=float(data.get("heartbeat_at", 0.0)),
+            lock_path=lock_path,
+            token=str(data.get("token", "")),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_lock_stale(
+    info: FileLockInfo | None,
+    lock_path: Path,
+    *,
+    local_hostname: str,
+    stale_heartbeat_seconds: float,
+) -> bool:
+    """Return True if an existing lock belongs to a dead local PID or expired heartbeat."""
+    now = time.time()
+    if info is None:
+        # Corrupt or half-written lockfile: only treat as stale if older than 5 seconds
+        try:
+            age = now - lock_path.stat().st_mtime
+            return age > 5.0
+        except OSError:
+            return True
+
+    if info.hostname == local_hostname:
+        if info.pid <= 0:
+            return True
+        try:
+            if not psutil.pid_exists(info.pid):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+
+    if info.heartbeat_at > 0 and (now - info.heartbeat_at) > stale_heartbeat_seconds:
+        return True
+
+    return False
+
+
+_ACTIVE_MANAGERS: weakref.WeakSet[DocumentLockManager] = weakref.WeakSet()
+
+
+def _cleanup_all_locks_at_exit() -> None:
+    for mgr in list(_ACTIVE_MANAGERS):
+        try:
+            mgr.release()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_cleanup_all_locks_at_exit)
+
+
+class DocumentLockManager:
+    """Manages a single cooperative document lockfile for one editor window/session."""
+
+    def __init__(self) -> None:
+        self._lock_path: Path | None = None
+        self._target_path: Path | None = None
+        self._token: str = ""
+        self._acquired_at: str = ""
+        self._owner_user: str = _current_user()
+        self._hostname: str = _current_hostname()
+        self._pid: int = os.getpid()
+        _ACTIVE_MANAGERS.add(self)
+
+    @property
+    def active_lock_path(self) -> Path | None:
+        return self._lock_path
+
+    @property
+    def locked_target_path(self) -> Path | None:
+        return self._target_path
+
+    @property
+    def is_holding_lock(self) -> bool:
+        return self._lock_path is not None
+
+    def check_foreign_lock(
+        self,
+        csv_path: Path,
+        *,
+        stale_heartbeat_seconds: float = DEFAULT_STALE_HEARTBEAT_SECONDS,
+    ) -> FileLockInfo | None:
+        """Return active `FileLockInfo` if `csv_path` is locked by another session, else None."""
+        target = Path(csv_path).resolve()
+        lpath = lock_path_for(target)
+        if self._lock_path == lpath and self._target_path == target:
+            return None
+        if not lpath.exists():
+            return None
+        existing = _read_lock_info(lpath)
+        if (
+            existing is not None
+            and existing.token
+            and existing.token == self._token
+            and existing.pid == self._pid
+        ):
+            return None
+        if _is_lock_stale(
+            existing,
+            lpath,
+            local_hostname=self._hostname,
+            stale_heartbeat_seconds=stale_heartbeat_seconds,
+        ):
+            return None
+        return existing or FileLockInfo(
+            owner_user="unbekannt",
+            hostname="unbekannt",
+            pid=-1,
+            acquired_at="",
+            heartbeat_at=0.0,
+            lock_path=lpath,
+        )
+
+    def _serialize_payload(self, now_ts: float) -> bytes:
+        payload = {
+            "owner_user": self._owner_user,
+            "hostname": self._hostname,
+            "pid": self._pid,
+            "acquired_at": self._acquired_at,
+            "heartbeat_at": now_ts,
+            "token": self._token,
+        }
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def _try_create_exclusive(self, lock_path: Path) -> None:
+        now_ts = time.time()
+        self._acquired_at = datetime.datetime.now().isoformat(timespec="seconds")
+        self._token = uuid.uuid4().hex
+        raw = self._serialize_payload(now_ts)
+        fd = os.open(
+            str(lock_path),
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o600,
+        )
+        try:
+            os.write(fd, raw)
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+    def acquire(
+        self,
+        csv_path: Path,
+        *,
+        stale_heartbeat_seconds: float = DEFAULT_STALE_HEARTBEAT_SECONDS,
+    ) -> LockAcquireResult:
+        """Atomically acquire the cooperative lockfile for `csv_path`.
+
+        - If we already hold the lock for `csv_path`, refreshes its heartbeat and returns acquired.
+        - If a stale lockfile exists (dead local PID or expired heartbeat), removes it and acquires.
+        - If an active foreign lock exists, returns `LockAcquireResult` with `conflict` set.
+        - If the directory is read-only, returns `LockAcquireResult` with `read_only_dir=True`.
+        """
+        target = Path(csv_path).resolve()
+        lpath = lock_path_for(target)
+
+        if self._lock_path == lpath and self._target_path == target and lpath.exists():
+            self.refresh_heartbeat()
+            return LockAcquireResult(acquired=True, lock_path=lpath)
+
+        # Release any previously held lock on another file
+        self.release()
+
+        for attempt in range(2):
+            try:
+                self._try_create_exclusive(lpath)
+                self._lock_path = lpath
+                self._target_path = target
+                return LockAcquireResult(acquired=True, lock_path=lpath)
+            except FileExistsError:
+                existing = _read_lock_info(lpath)
+                if attempt == 0 and _is_lock_stale(
+                    existing,
+                    lpath,
+                    local_hostname=self._hostname,
+                    stale_heartbeat_seconds=stale_heartbeat_seconds,
+                ):
+                    try:
+                        lpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                return LockAcquireResult(
+                    acquired=False,
+                    conflict=existing
+                    or FileLockInfo(
+                        owner_user="unbekannt",
+                        hostname="unbekannt",
+                        pid=-1,
+                        acquired_at="",
+                        heartbeat_at=0.0,
+                        lock_path=lpath,
+                    ),
+                    lock_path=lpath,
+                )
+            except PermissionError:
+                return LockAcquireResult(
+                    acquired=False,
+                    read_only_dir=True,
+                    lock_path=lpath,
+                )
+            except OSError:
+                return LockAcquireResult(
+                    acquired=False,
+                    read_only_dir=True,
+                    lock_path=lpath,
+                )
+
+        return LockAcquireResult(acquired=False, lock_path=lpath)
+
+    def refresh_heartbeat(self) -> None:
+        """Update `heartbeat_at` in our active lockfile if we still own it."""
+        if self._lock_path is None:
+            return
+        info = _read_lock_info(self._lock_path)
+        if info is not None and info.token and info.token != self._token:
+            return
+        try:
+            self._lock_path.write_bytes(self._serialize_payload(time.time()))
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        """Release the currently held lockfile, verifying ownership token/PID first."""
+        lpath = self._lock_path
+        token = self._token
+        self._lock_path = None
+        self._target_path = None
+        self._token = ""
+        if lpath is None:
+            return
+        try:
+            info = _read_lock_info(lpath)
+            if info is None or (info.token == token and info.pid == self._pid):
+                lpath.unlink(missing_ok=True)
+        except OSError:
+            pass

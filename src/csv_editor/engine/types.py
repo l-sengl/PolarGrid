@@ -1,0 +1,263 @@
+"""Core domain types and immutable state contracts for the CSV engine.
+
+IMPORTANT:
+Do not rename classes or fields in this module across implementation phases.
+All engine and UI modules depend on these exact contracts.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    import polars as pl
+
+# Fixed RecordBatch row count for all uncompressed Arrow IPC files on disk.
+BATCH_SIZE: int = 65_536
+
+# Viewport page size cached in VirtualCsvTableModel (plain Python lists).
+PAGE_SIZE: int = 1_024
+
+# Maximum dirty cells per column in EditOverlay before automatic promotion to a sidecar IPC file.
+OVERLAY_PROMOTION_THRESHOLD: int = 100_000
+
+# Maximum snapshots retained on the Undo stack before TempStore garbage-collects old IPC files.
+MAX_UNDO_STEPS: int = 25
+
+# Physical row IDs with bit 31 set (>= 2^31) represent manually inserted rows stored in EditOverlay.
+INSERTED_ROW_BIT: int = 1 << 31
+
+ProgressCallback = Callable[[int, str], None]
+LineTerminatorOption = Literal["auto", "\r\n", "\n", "\r"]
+ConcreteLineTerminator = Literal["\r\n", "\n", "\r"]
+FilterOperator = Literal[
+    "contains",
+    "not_contains",
+    "equals",
+    "not_equals",
+    "starts_with",
+    "ends_with",
+    "regex",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "between",
+    "is_empty",
+    "not_empty",
+    "in_set",
+    "not_in_set",
+]
+TextTransformMode = Literal["trim", "upper", "lower", "title"]
+ExpressionMode = Literal["calc", "polars", "python"]
+DateOrderMode = Literal["auto_dmy", "dmy", "mdy", "ymd", "excel_serial", "unix_ts", "custom"]
+ImportColumnType = Literal[
+    "auto",
+    "text",
+    "number",
+    "integer",
+    "float",
+    "date_dmy",
+    "date_mdy",
+    "date_ymd",
+]
+ColumnTargetType = Literal["text", "number", "integer", "float"]
+DecimalSeparatorMode = Literal["auto", "dot", "comma"]
+UnparsableNumberPolicy = Literal["null", "keep_text"]
+
+
+def noop_progress(_percent: int, _message: str) -> None:
+    """Default no-op progress callback."""
+
+
+def excel_col_name(col_idx: int) -> str:
+    """Convert 0-based column index to spreadsheet letters (0 -> 'A', 25 -> 'Z', 26 -> 'AA')."""
+    if col_idx < 0:
+        raise ValueError(f"Column index must be >= 0, got {col_idx}")
+    chars: list[str] = []
+    n = col_idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def parse_excel_col_name(letters: str) -> int:
+    """Convert spreadsheet column letters ('A', 'Z', 'AA') to 0-based column index."""
+    cleaned = letters.strip().upper()
+    if not cleaned or not cleaned.isalpha() or not cleaned.isascii():
+        raise ValueError(f"Invalid spreadsheet column reference: {letters!r}")
+    idx = 0
+    for ch in cleaned:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+class OperationCancelledError(Exception):
+    """Raised when a cooperative CancelToken aborts a background engine operation."""
+
+
+@dataclass(slots=True)
+class CancelToken:
+    """Thread-safe cooperative cancellation token checked between 65k-row batches."""
+
+    _event: threading.Event = field(default_factory=threading.Event)
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def raise_if_cancelled(self) -> None:
+        if self._event.is_set():
+            raise OperationCancelledError("Operation wurde abgebrochen.")
+
+
+@dataclass(slots=True)
+class CsvImportConfig:
+    """Configuration for sniffing and importing a CSV file."""
+
+    path: Path
+    encoding: str = "utf-8"
+    delimiter: str = ";"
+    quote_char: str | None = '"'
+    line_terminator: LineTerminatorOption = "auto"
+    has_header: bool = True
+    skip_rows: int = 0
+    all_as_text: bool = False
+    column_types: dict[int, ImportColumnType] = field(default_factory=dict)
+    import_date_target_format: str = "YYYY-MM-DD"
+
+
+@dataclass(slots=True)
+class DateConversionConfig:
+    """Configuration for converting date/datetime formats in one or more columns."""
+
+    col_ids: list[str]
+    source_mode: DateOrderMode = "auto_dmy"
+    custom_source_format: str = ""
+    target_format: str = "TT.MM.JJJJ"
+    locale: Literal["de", "en"] = "de"
+    keep_unparsed: bool = True
+    in_place: bool = True
+    new_col_name: str | None = None
+
+
+@dataclass(slots=True)
+class ColumnTypeConversionConfig:
+    """Configuration for converting column data types between Text and Numeric types."""
+
+    col_ids: list[str]
+    target_type: ColumnTargetType = "number"
+    decimal_separator: DecimalSeparatorMode = "auto"
+    on_unparsable: UnparsableNumberPolicy = "null"
+    in_place: bool = True
+    new_col_name: str | None = None
+
+
+@dataclass(slots=True)
+class CsvExportConfig:
+    """Configuration for streaming a TableSnapshot out to a CSV file."""
+
+    path: Path
+    encoding: str = "utf-8"
+    delimiter: str = ";"
+    quote_char: str = '"'
+    line_terminator: ConcreteLineTerminator = "\r\n"
+    include_header: bool = True
+
+
+@dataclass(slots=True)
+class SniffResult:
+    """Auto-detected CSV dialect and preview rows for the Import Wizard."""
+
+    detected_config: CsvImportConfig
+    detected_eol_display: str
+    preview_headers: list[str]
+    preview_rows: list[list[str]]
+    had_encoding_replacements: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnRef:
+    """Metadata mapping a logical column in a TableSnapshot to its physical Arrow IPC file."""
+
+    col_id: str
+    name: str
+    ipc_path: Path | None
+    physical_name: str
+    dtype: pl.DataType
+
+
+@dataclass(frozen=True, slots=True)
+class FilterCondition:
+    """Single column filter rule combined via logical AND across active filters."""
+
+    col_id: str
+    op: FilterOperator
+    value: Any = None
+    value2: Any = None
+    case_sensitive: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SortSpec:
+    """Single sort key specification within a multi-column sort."""
+
+    col_id: str
+    descending: bool = False
+    nulls_last: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionStats:
+    """Quick summary statistics displayed in the Calc-like status bar."""
+
+    cell_count: int
+    non_empty_count: int
+    numeric_count: int
+    sum_val: float | None = None
+    avg_val: float | None = None
+    min_val: float | None = None
+    max_val: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TableSnapshot:
+    """Immutable document checkpoint enabling O(1) Undo/Redo without full data copies."""
+
+    description: str
+    physical_row_count: int
+    columns: tuple[ColumnRef, ...]
+    base_row_ids_path: Path | None
+    total_rows: int
+    view_row_ids_path: Path | None
+    visible_rows: int
+    active_filters: tuple[FilterCondition, ...] = ()
+    active_sorts: tuple[SortSpec, ...] = ()
+    overlay_version: int = 0
+
+
+MemoryMode = Literal["eco", "auto", "turbo"]
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryStatus:
+    """Live RAM and LRU column-block cache telemetry for adaptive memory modes."""
+
+    mode: MemoryMode
+    rss_bytes: int
+    cache_used_bytes: int
+    cache_budget_bytes: int
+    hit_count: int
+    miss_count: int
+    in_memory_files: int = 0
+    spilled_files: int = 0
+    disk_read_count: int = 0
+    disk_write_count: int = 0
