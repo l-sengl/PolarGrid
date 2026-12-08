@@ -9,7 +9,10 @@ Designed for 1M-10M+ rows at 60 FPS:
 
 from __future__ import annotations
 
+import math
+import re
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import (
@@ -20,13 +23,97 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QBrush, QColor, QFont
 
 from csv_editor.engine.csv_engine import CsvEngine
-from csv_editor.engine.types import PAGE_SIZE, TableSnapshot, excel_col_name
+from csv_editor.engine.types import (
+    PAGE_SIZE,
+    CancelToken,
+    NumberDisplayFormat,
+    TableSnapshot,
+    excel_col_name,
+)
 from csv_editor.ui.workers import DebouncedPageFetcher
 
 MAX_CACHED_PAGES: int = 8
+PHANTOM_EXTRA_COLS: int = 10
+PHANTOM_EXTRA_ROWS: int = 10
+PHANTOM_ASYNC_ROW_THRESHOLD: int = 500_000
+
+VALID_NUMBER_DISPLAY_FORMATS: frozenset[str] = frozenset(
+    {"international", "german", "dot_only", "comma_only"}
+)
+
+_ALIGN_LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+_ALIGN_RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+
+_DATE_VALUE_RE = re.compile(
+    r"^(?:"
+    r"\d{1,4}[./-]\d{1,2}(?:[./-]\d{1,4})?"
+    r"(?:[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{8}"
+    r"|\d{1,2}\.?\s+[A-Za-zÄÖÜäöüß]{3,12}\.?\s+\d{2,4}"
+    r"|[A-Za-zÄÖÜäöüß]{3,12}\s+\d{2,4}"
+    r"|Q[1-4]\s*[/\- ]?\s*\d{2,4}"
+    r"|KW\s*\d{1,2}(?:\s*[/\- ]\s*\d{2,4})?"
+    r"|\d{4}-W\d{1,2}"
+    r")$"
+)
+
+
+def _is_recognized_date_text(val: str) -> bool:
+    """Return True if a non-empty string matches a recognized date/datetime display pattern."""
+    s = val.strip()
+    return bool(s and _DATE_VALUE_RE.match(s))
+
+
+def format_number_display(val: int | float, fmt: NumberDisplayFormat) -> str:
+    """Format a Python int/float (excluding bool) for DisplayRole in < 1 µs."""
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int):
+        if fmt == "international":
+            return f"{val:,}"
+        if fmt == "german":
+            return f"{val:,}".replace(",", ".")
+        return str(val)
+    # float: preserve full shortest-representation precision from Python str(float)
+    s = str(val)
+    if fmt == "dot_only":
+        return s
+    if not math.isfinite(val):
+        return s
+    if "e" in s or "E" in s:
+        return s.replace(".", ",") if fmt in ("german", "comma_only") else s
+    if fmt == "comma_only":
+        return s.replace(".", ",")
+    int_part, sep, frac_part = s.partition(".")
+    needs_group = len(int_part) > (4 if int_part.startswith("-") else 3)
+    if fmt == "international":
+        if not needs_group:
+            return s
+        grouped = f"{int(int_part):,}"
+        return f"{grouped}.{frac_part}" if sep else grouped
+    # "german"
+    if not needs_group:
+        return f"{int_part},{frac_part}" if sep else int_part
+    grouped = f"{int(int_part):,}".replace(",", ".")
+    return f"{grouped},{frac_part}" if sep else grouped
+
+
+def format_number_edit(val: int | float, fmt: NumberDisplayFormat) -> str:
+    """Format a Python int/float (excluding bool) for EditRole without thousands separators."""
+    if isinstance(val, bool) or isinstance(val, int):
+        return str(val)
+    s = str(val)
+    if fmt in ("german", "comma_only") and math.isfinite(val):
+        return s.replace(".", ",")
+    return s
+
+ModelTaskRunnerCallback = Callable[
+    [str, str, Callable[[CancelToken, Callable[[int, str], None]], Any], Callable[[Any], None]],
+    None,
+]
 
 
 class VirtualCsvTableModel(QAbstractTableModel):
@@ -41,17 +128,29 @@ class VirtualCsvTableModel(QAbstractTableModel):
         page_size: int = PAGE_SIZE,
         max_cached_pages: int = MAX_CACHED_PAGES,
         debounce_ms: int = 15,
+        phantom_enabled: bool = True,
+        number_display_format: NumberDisplayFormat = "dot_only",
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._page_size = page_size
         self._max_cached_pages = max(1, max_cached_pages)
+        self._phantom_enabled: bool = bool(phantom_enabled)
+        self._number_display_format: NumberDisplayFormat = (
+            number_display_format
+            if number_display_format in VALID_NUMBER_DISPLAY_FORMATS
+            else "dot_only"
+        )
+        self._phantom_header_brush = QBrush(QColor("#888888"))
+        self._task_runner: ModelTaskRunnerCallback | None = None
 
         self._snapshot: TableSnapshot | None = None
         self._row_count: int = 0
         self._col_count: int = 0
         self._max_page: int = -1
         self._col_ids: tuple[str, ...] = ()
+        self._col_is_numeric: tuple[bool, ...] = ()
+        self._col_is_date: tuple[bool, ...] = ()
         self._header_labels: tuple[str, ...] = ()
         self._filtered_col_ids: frozenset[str] = frozenset()
         self._sort_directions: dict[str, bool] = {}
@@ -75,6 +174,67 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def snapshot(self) -> TableSnapshot | None:
         return self._snapshot
 
+    @property
+    def data_row_count(self) -> int:
+        """Number of real CSV rows currently visible (excluding trailing phantom rows)."""
+        return self._row_count
+
+    @property
+    def data_col_count(self) -> int:
+        """Number of real CSV columns (excluding trailing phantom columns)."""
+        return self._col_count
+
+    @property
+    def phantom_enabled(self) -> bool:
+        """Whether trailing phantom rows/columns are exposed (False in read-only mode)."""
+        return self._phantom_enabled
+
+    @property
+    def phantom_row_count(self) -> int:
+        """Number of extra virtual phantom rows currently shown below the real data."""
+        return PHANTOM_EXTRA_ROWS if (self._snapshot is not None and self._phantom_enabled) else 0
+
+    @property
+    def phantom_col_count(self) -> int:
+        """Number of extra virtual phantom columns currently shown right of the real data."""
+        return PHANTOM_EXTRA_COLS if (self._snapshot is not None and self._phantom_enabled) else 0
+
+    def is_phantom_row(self, row: int) -> bool:
+        """Return True if `row` lies in the virtual phantom area below the real data."""
+        return (
+            self._snapshot is not None
+            and self._phantom_enabled
+            and self._row_count <= row < self._row_count + PHANTOM_EXTRA_ROWS
+        )
+
+    def is_phantom_col(self, col: int) -> bool:
+        """Return True if `col` lies in the virtual phantom area right of the real data."""
+        return (
+            self._snapshot is not None
+            and self._phantom_enabled
+            and self._col_count <= col < self._col_count + PHANTOM_EXTRA_COLS
+        )
+
+    def is_phantom_cell(self, row: int, col: int) -> bool:
+        """Return True if `(row, col)` lies in a phantom row or phantom column."""
+        return self.is_phantom_row(row) or self.is_phantom_col(col)
+
+    def set_phantom_enabled(self, enabled: bool) -> None:
+        """Enable or disable phantom rows/columns (e.g. disabled in read-only mode)."""
+        new_state = bool(enabled)
+        if new_state == self._phantom_enabled:
+            return
+        if self._snapshot is None:
+            self._phantom_enabled = new_state
+            return
+        self.beginResetModel()
+        self._phantom_enabled = new_state
+        self.endResetModel()
+
+    def set_task_runner(self, task_runner: ModelTaskRunnerCallback | None) -> None:
+        """Attach an async task runner used when materializing phantom rows on >500k tables."""
+        self._task_runner = task_runner
+
     def col_id_at(self, col_idx: int) -> str | None:
         """Return the stable `col_id` for visual column index `col_idx`, or None."""
         if 0 <= col_idx < self._col_count:
@@ -85,6 +245,25 @@ class VirtualCsvTableModel(QAbstractTableModel):
     def cached_page_indices(self) -> list[int]:
         """Return currently cached page indices in LRU -> MRU order."""
         return list(self._page_cache.keys())
+
+    @property
+    def number_display_format(self) -> NumberDisplayFormat:
+        """Return the active global number display format for numeric cells."""
+        return self._number_display_format
+
+    def set_number_display_format(self, fmt: NumberDisplayFormat) -> None:
+        """Switch global numeric display formatting immediately without invalidating PageCache."""
+        if fmt not in VALID_NUMBER_DISPLAY_FORMATS:
+            raise ValueError(f"Unsupported number display format: {fmt!r}")
+        if fmt == self._number_display_format:
+            return
+        self._number_display_format = fmt
+        if self._row_count > 0 and self._col_count > 0:
+            self.dataChanged.emit(
+                self.index(0, 0),
+                self.index(self._row_count - 1, self._col_count - 1),
+                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
+            )
 
     @property
     def max_cached_pages(self) -> int:
@@ -131,6 +310,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._col_count = 0
             self._max_page = -1
             self._col_ids = ()
+            self._col_is_numeric = ()
+            self._col_is_date = ()
             self._header_labels = ()
             self._filtered_col_ids = frozenset()
             self._sort_directions = {}
@@ -141,6 +322,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 (self._row_count - 1) // self._page_size if self._row_count > 0 else -1
             )
             self._col_ids = tuple(col.col_id for col in snapshot.columns)
+            self._col_is_numeric = tuple(bool(col.dtype.is_numeric()) for col in snapshot.columns)
+            self._col_is_date = tuple(bool(col.is_date) for col in snapshot.columns)
             self._filtered_col_ids = frozenset(f.col_id for f in snapshot.active_filters)
             self._sort_directions = {s.col_id: s.descending for s in snapshot.active_sorts}
             self._header_labels = self._build_header_labels(snapshot)
@@ -176,6 +359,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
             or new_sorts != self._sort_directions
         )
         self._snapshot = snapshot
+        self._col_is_numeric = tuple(bool(col.dtype.is_numeric()) for col in snapshot.columns)
+        self._col_is_date = tuple(bool(col.is_date) for col in snapshot.columns)
         self._filtered_col_ids = new_filtered
         self._sort_directions = new_sorts
         self._header_labels = new_headers
@@ -199,7 +384,11 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self.dataChanged.emit(
                 self.index(0, 0),
                 self.index(self._row_count - 1, self._col_count - 1),
-                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.EditRole,
+                    Qt.ItemDataRole.TextAlignmentRole,
+                ],
             )
             self._fetcher.request_page(0, self._generation, self._max_page, set())
 
@@ -207,17 +396,17 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self,
         parent: QModelIndex | QPersistentModelIndex = QModelIndex(),  # noqa: B008
     ) -> int:
-        if parent.isValid():
+        if parent.isValid() or self._snapshot is None:
             return 0
-        return self._row_count
+        return self._row_count + (PHANTOM_EXTRA_ROWS if self._phantom_enabled else 0)
 
     def columnCount(
         self,
         parent: QModelIndex | QPersistentModelIndex = QModelIndex(),  # noqa: B008
     ) -> int:
-        if parent.isValid():
+        if parent.isValid() or self._snapshot is None:
             return 0
-        return self._col_count
+        return self._col_count + (PHANTOM_EXTRA_COLS if self._phantom_enabled else 0)
 
     def headerData(
         self,
@@ -231,13 +420,21 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 font.setBold(True)
                 return font
             return None
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if orientation == Qt.Orientation.Horizontal and self.is_phantom_col(section):
+                return self._phantom_header_brush
+            if orientation == Qt.Orientation.Vertical and self.is_phantom_row(section):
+                return self._phantom_header_brush
+            return None
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         if orientation == Qt.Orientation.Horizontal:
             if 0 <= section < self._col_count:
                 return self._header_labels[section]
+            if self.is_phantom_col(section):
+                return excel_col_name(section)
             return None
-        if 0 <= section < self._row_count:
+        if 0 <= section < self._row_count or self.is_phantom_row(section):
             return str(section + 1)
         return None
 
@@ -259,17 +456,67 @@ class VirtualCsvTableModel(QAbstractTableModel):
         role: int = Qt.ItemDataRole.DisplayRole,
     ) -> Any:
         if (
-            role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole)
+            role
+            not in (
+                Qt.ItemDataRole.DisplayRole,
+                Qt.ItemDataRole.EditRole,
+                Qt.ItemDataRole.TextAlignmentRole,
+            )
             or not index.isValid()
         ):
             return None
 
         row = index.row()
         col = index.column()
-        if row < 0 or row >= self._row_count or col < 0 or col >= self._col_count:
+        if row < 0 or col < 0:
+            return None
+
+        # O(1) < 1 µs phantom fast path: zero PageCache lookup, zero background worker calls
+        if row >= self._row_count or col >= self._col_count:
+            if (
+                self._snapshot is not None
+                and self._phantom_enabled
+                and row < self._row_count + PHANTOM_EXTRA_ROWS
+                and col < self._col_count + PHANTOM_EXTRA_COLS
+            ):
+                if role == Qt.ItemDataRole.TextAlignmentRole:
+                    return _ALIGN_LEFT
+                return ""
             return None
 
         col_id = self._col_ids[col]
+
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            page_idx = row // self._page_size
+            page = self._page_cache.get(page_idx)
+            if page is not None:
+                col_vals = page.get(col_id)
+                if col_vals is not None:
+                    local_row = row - page_idx * self._page_size
+                    if local_row < len(col_vals):
+                        val = col_vals[local_row]
+                        if val is not None:
+                            if isinstance(val, bool):
+                                return _ALIGN_LEFT
+                            if isinstance(val, (int, float)):
+                                return _ALIGN_RIGHT
+                            if isinstance(val, str):
+                                if not val:
+                                    return (
+                                        _ALIGN_RIGHT
+                                        if (self._col_is_numeric[col] or self._col_is_date[col])
+                                        else _ALIGN_LEFT
+                                    )
+                                if self._col_is_date[col] and _is_recognized_date_text(val):
+                                    return _ALIGN_RIGHT
+                                return _ALIGN_LEFT
+                            return _ALIGN_LEFT
+            return (
+                _ALIGN_RIGHT
+                if (self._col_is_numeric[col] or self._col_is_date[col])
+                else _ALIGN_LEFT
+            )
+
         if role == Qt.ItemDataRole.EditRole:
             formula = self._engine.get_cell_formula(row, col_id)
             if formula is not None:
@@ -288,7 +535,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
             val = col_vals[local_row]
             if val is None:
                 return ""
-            return val if isinstance(val, str) else str(val)
+            if isinstance(val, str):
+                return val
+            if isinstance(val, bool):
+                return str(val)
+            if isinstance(val, (int, float)):
+                if role == Qt.ItemDataRole.EditRole:
+                    return format_number_edit(val, self._number_display_format)
+                return format_number_display(val, self._number_display_format)
+            return str(val)
 
         # On EditRole (user explicitly opened an editor via F2/double-click on an uncached row),
         # fetch just that single cell so the editor shows the real value rather than "".
@@ -297,7 +552,15 @@ class VirtualCsvTableModel(QAbstractTableModel):
             vals = single.get(col_id)
             if vals:
                 val = vals[0]
-                return "" if val is None else (val if isinstance(val, str) else str(val))
+                if val is None:
+                    return ""
+                if isinstance(val, str):
+                    return val
+                if isinstance(val, bool):
+                    return str(val)
+                if isinstance(val, (int, float)):
+                    return format_number_edit(val, self._number_display_format)
+                return str(val)
             return ""
 
         # DisplayRole cache miss: never block UI thread; request debounced LIFO background fetch
@@ -308,6 +571,130 @@ class VirtualCsvTableModel(QAbstractTableModel):
             set(self._page_cache.keys()),
         )
         return ""
+
+    def _apply_materialized_edit(
+        self,
+        new_snap: TableSnapshot,
+        edit_row: int,
+        edit_col: int,
+        raw_value: Any,
+    ) -> None:
+        """Incrementally grow model dimensions after phantom materialization (preserves cursor)."""
+        self._generation += 1
+        self._fetcher.set_generation(self._generation)
+
+        old_data_rows = self._row_count
+        old_data_cols = self._col_count
+        old_total_rows = self.rowCount()
+        old_total_cols = self.columnCount()
+
+        new_data_rows = new_snap.visible_rows
+        new_data_cols = len(new_snap.columns)
+        extra_phantom_rows = PHANTOM_EXTRA_ROWS if self._phantom_enabled else 0
+        extra_phantom_cols = PHANTOM_EXTRA_COLS if self._phantom_enabled else 0
+        new_total_rows = new_data_rows + extra_phantom_rows
+        new_total_cols = new_data_cols + extra_phantom_cols
+
+        new_col_ids = tuple(c.col_id for c in new_snap.columns)
+        new_col_is_numeric = tuple(bool(c.dtype.is_numeric()) for c in new_snap.columns)
+        new_col_is_date = tuple(bool(c.is_date) for c in new_snap.columns)
+        added_col_ids = new_col_ids[old_data_cols:]
+
+        if new_total_cols > old_total_cols:
+            self.beginInsertColumns(QModelIndex(), old_total_cols, new_total_cols - 1)
+            self._col_count = new_data_cols
+            self._col_ids = new_col_ids
+            self._col_is_numeric = new_col_is_numeric
+            self._col_is_date = new_col_is_date
+            self._header_labels = self._build_header_labels(new_snap)
+            self._snapshot = new_snap
+            self.endInsertColumns()
+        else:
+            self._col_count = new_data_cols
+            self._col_ids = new_col_ids
+            self._col_is_numeric = new_col_is_numeric
+            self._col_is_date = new_col_is_date
+            self._header_labels = self._build_header_labels(new_snap)
+            self._snapshot = new_snap
+
+        if new_total_rows > old_total_rows:
+            self.beginInsertRows(QModelIndex(), old_total_rows, new_total_rows - 1)
+            self._row_count = new_data_rows
+            self._max_page = (
+                (self._row_count - 1) // self._page_size if self._row_count > 0 else -1
+            )
+            self._snapshot = new_snap
+            self.endInsertRows()
+        else:
+            self._row_count = new_data_rows
+            self._max_page = (
+                (self._row_count - 1) // self._page_size if self._row_count > 0 else -1
+            )
+
+        self._filtered_col_ids = frozenset(f.col_id for f in new_snap.active_filters)
+        self._sort_directions = {s.col_id: s.descending for s in new_snap.active_sorts}
+
+        # Resolve display value (for formulas or numeric columns, read evaluated/coerced value)
+        target_col_id = new_col_ids[edit_col]
+        if (isinstance(raw_value, str) and raw_value.startswith("=")) or self._col_is_numeric[
+            edit_col
+        ]:
+            fetched = self._engine.fetch_page(edit_row, 1, [target_col_id]).get(target_col_id)
+            display_val = fetched[0] if fetched else raw_value
+        else:
+            display_val = raw_value
+
+        # Patch existing cached pages in-place so zero flicker occurs
+        if added_col_ids:
+            for p_idx, page in self._page_cache.items():
+                p_len = min(self._page_size, max(0, old_data_rows - p_idx * self._page_size))
+                for new_cid in added_col_ids:
+                    page[new_cid] = [None] * p_len
+
+        if new_data_rows > old_data_rows:
+            last_old_page = (old_data_rows - 1) // self._page_size if old_data_rows > 0 else 0
+            if last_old_page in self._page_cache:
+                tail_page = self._page_cache[last_old_page]
+                target_len = min(self._page_size, new_data_rows - last_old_page * self._page_size)
+                for cid in new_col_ids:
+                    col_list = tail_page.get(cid)
+                    if col_list is None:
+                        tail_page[cid] = [None] * target_len
+                    elif len(col_list) < target_len:
+                        col_list.extend([None] * (target_len - len(col_list)))
+
+        edit_page_idx = edit_row // self._page_size
+        edit_page = self._page_cache.get(edit_page_idx)
+        if edit_page is not None:
+            col_vals = edit_page.get(target_col_id)
+            local_row = edit_row - edit_page_idx * self._page_size
+            if col_vals is not None and 0 <= local_row < len(col_vals):
+                col_vals[local_row] = display_val
+
+        if new_data_cols > old_data_cols and new_total_cols > 0:
+            self.headerDataChanged.emit(
+                Qt.Orientation.Horizontal,
+                old_data_cols,
+                new_total_cols - 1,
+            )
+        if new_data_rows > old_data_rows and new_total_rows > 0:
+            self.headerDataChanged.emit(
+                Qt.Orientation.Vertical,
+                old_data_rows,
+                new_total_rows - 1,
+            )
+
+        edit_idx = self.index(edit_row, edit_col)
+        self.dataChanged.emit(
+            edit_idx,
+            edit_idx,
+            [
+                Qt.ItemDataRole.DisplayRole,
+                Qt.ItemDataRole.EditRole,
+                Qt.ItemDataRole.TextAlignmentRole,
+            ],
+        )
+        self.snapshot_changed.emit(new_snap)
 
     def setData(
         self,
@@ -320,14 +707,43 @@ class VirtualCsvTableModel(QAbstractTableModel):
 
         row = index.row()
         col = index.column()
-        if row < 0 or row >= self._row_count or col < 0 or col >= self._col_count:
+        if row < 0 or col < 0 or row >= self.rowCount() or col >= self.columnCount():
             return False
+
+        # Lazy materialization when typing a non-empty value into a phantom cell
+        if row >= self._row_count or col >= self._col_count:
+            if not self._phantom_enabled:
+                return False
+            if value is None or (isinstance(value, str) and value == ""):
+                return False
+
+            # Guard against UI stalls when appending rows to very large (>500k row) tables
+            if (
+                row >= self._row_count
+                and self._row_count > PHANTOM_ASYNC_ROW_THRESHOLD
+                and self._task_runner is not None
+            ):
+                self._task_runner(
+                    "Zeilen anfügen",
+                    "Erweitere Tabelle...",
+                    lambda cancel, progress: self._engine.materialize_and_set_cells(
+                        [(row, col, value)],
+                        cancel=cancel,
+                        progress=progress,
+                    ),
+                    lambda snap: self._apply_materialized_edit(snap, row, col, value),
+                )
+                return True
+
+            new_snap = self._engine.materialize_and_set_cells([(row, col, value)])
+            self._apply_materialized_edit(new_snap, row, col, value)
+            return True
 
         col_id = self._col_ids[col]
         new_snap = self._engine.set_cells([(row, col_id, value)])
         self._snapshot = new_snap
 
-        if isinstance(value, str) and value.startswith("="):
+        if (isinstance(value, str) and value.startswith("=")) or self._col_is_numeric[col]:
             fetched = self._engine.fetch_page(row, 1, [col_id]).get(col_id)
             display_val = fetched[0] if fetched else value
         else:
@@ -345,7 +761,11 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self.dataChanged.emit(
             index,
             index,
-            [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole],
+            [
+                Qt.ItemDataRole.DisplayRole,
+                Qt.ItemDataRole.EditRole,
+                Qt.ItemDataRole.TextAlignmentRole,
+            ],
         )
         self.snapshot_changed.emit(new_snap)
         return True
@@ -368,5 +788,5 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self.dataChanged.emit(
             self.index(top_row, 0),
             self.index(bottom_row, self._col_count - 1),
-            [Qt.ItemDataRole.DisplayRole],
+            [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.TextAlignmentRole],
         )

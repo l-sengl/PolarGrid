@@ -18,9 +18,16 @@ from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QCloseEvent,
+    QColor,
     QDragEnterEvent,
     QDropEvent,
+    QIcon,
     QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -31,6 +38,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -52,6 +60,7 @@ from csv_editor.engine.types import (
     FilterCondition,
     LineTerminatorOption,
     MemoryMode,
+    NumberDisplayFormat,
     SelectionStats,
     SortSpec,
     TableSnapshot,
@@ -105,6 +114,74 @@ def get_process_rss_mb() -> float:
         pass
 
     return 0.0
+
+
+def _render_arrow_pixmap(
+    direction: Literal["undo", "redo"],
+    color: QColor,
+    logical_size: int = 16,
+    dpr: float = 1.0,
+) -> QPixmap:
+    """Render a crisp anti-aliased curved undo/redo arrow pixmap."""
+    px_size = max(16, int(round(logical_size * dpr)))
+    pm = QPixmap(px_size, px_size)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(color)
+    pen.setWidthF(1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    scale = logical_size / 16.0
+    if direction == "redo":
+        painter.translate(logical_size, 0.0)
+        painter.scale(-scale, scale)
+    else:
+        painter.scale(scale, scale)
+
+    # Curved shaft from bottom-right up and across to top-left
+    arc = QPainterPath()
+    arc.moveTo(12.2, 12.2)
+    arc.cubicTo(13.8, 9.2, 12.4, 5.4, 8.2, 5.4)
+    arc.lineTo(3.4, 5.4)
+    painter.drawPath(arc)
+
+    # Arrowhead pointing left
+    head = QPainterPath()
+    head.moveTo(6.4, 2.6)
+    head.lineTo(3.0, 5.4)
+    head.lineTo(6.4, 8.2)
+    painter.drawPath(head)
+
+    painter.end()
+    return pm
+
+
+def _create_history_arrow_icon(
+    direction: Literal["undo", "redo"],
+    palette: QPalette,
+) -> QIcon:
+    """Create a theme-aware vector arrow icon with normal and disabled states."""
+    icon = QIcon()
+    normal_color = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText)
+    disabled_color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText)
+    for dpr in (1.0, 2.0):
+        icon.addPixmap(
+            _render_arrow_pixmap(direction, normal_color, 16, dpr),
+            QIcon.Mode.Normal,
+            QIcon.State.Off,
+        )
+        icon.addPixmap(
+            _render_arrow_pixmap(direction, disabled_color, 16, dpr),
+            QIcon.Mode.Disabled,
+            QIcon.State.Off,
+        )
+    return icon
 
 
 def _detect_concrete_eol(
@@ -165,6 +242,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self._model = VirtualCsvTableModel(self._engine, parent=self)
+        self._model.set_task_runner(self._run_table_task)
         self._model.snapshot_changed.connect(self._on_snapshot_changed)
         self._table_view = SpreadsheetTableView(
             self._engine,
@@ -199,6 +277,7 @@ class MainWindow(QMainWindow):
         self._build_actions_and_menus()
         self._build_status_bar()
         self._init_memory_mode_from_settings()
+        self._init_number_display_format_from_settings()
         self._update_ui_state()
 
         self._stats_timer = QTimer(self)
@@ -275,8 +354,9 @@ class MainWindow(QMainWindow):
         self.action_save.setShortcut(QKeySequence.StandardKey.Save)
         self.action_save.triggered.connect(lambda: self.save_current_file())
 
-        self.action_export = QAction("Speichern unter / Exportieren...", self)
+        self.action_export = QAction("Speichern unter", self)
         self.action_export.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.action_export.setToolTip("Speichern unter / Exportieren (Strg+Umschalt+S)")
         self.action_export.triggered.connect(lambda: self.export_file_dialog())
 
         self.action_run_template = QAction("Vorlage ausführen...", self)
@@ -287,10 +367,16 @@ class MainWindow(QMainWindow):
         self.action_exit.triggered.connect(self.close)
 
         self.action_undo = QAction("Rückgängig", self)
+        self.action_undo.setIcon(_create_history_arrow_icon("undo", self.palette()))
+        self.action_undo.setIconText("↩")
+        self.action_undo.setToolTip("Rückgängig (Strg+Z)")
         self.action_undo.setShortcut(QKeySequence.StandardKey.Undo)
         self.action_undo.triggered.connect(self.perform_undo)
 
         self.action_redo = QAction("Wiederholen", self)
+        self.action_redo.setIcon(_create_history_arrow_icon("redo", self.palette()))
+        self.action_redo.setIconText("↪")
+        self.action_redo.setToolTip("Wiederholen (Strg+Y)")
         self.action_redo.setShortcut(QKeySequence.StandardKey.Redo)
         self.action_redo.triggered.connect(self.perform_redo)
 
@@ -339,12 +425,22 @@ class MainWindow(QMainWindow):
         self.action_delete_visible_filtered = QAction(
             "Aktuell sichtbare (gefilterte) Zeilen löschen", self
         )
+        self.action_delete_visible_filtered.setIconText("Angezeigte Reihen löschen")
+        self.action_delete_visible_filtered.setToolTip(
+            "Löscht alle aktuell unter dem aktiven Filter angezeigten Zeilen "
+            "(rückgängig machbar mit Strg+Z)"
+        )
         self.action_delete_visible_filtered.triggered.connect(
             lambda: self.delete_filtered_rows_action(keep_instead_of_delete=False)
         )
 
         self.action_keep_only_filtered = QAction(
             "Nicht sichtbare Zeilen löschen (nur gefilterte behalten)", self
+        )
+        self.action_keep_only_filtered.setIconText("Versteckte Reihen löschen")
+        self.action_keep_only_filtered.setToolTip(
+            "Löscht alle durch den aktuellen Filter ausgeblendeten Zeilen und behält "
+            "nur die angezeigten Zeilen (rückgängig machbar mit Strg+Z)"
         )
         self.action_keep_only_filtered.triggered.connect(
             lambda: self.delete_filtered_rows_action(keep_instead_of_delete=True)
@@ -372,8 +468,11 @@ class MainWindow(QMainWindow):
         self.action_date_format.setShortcut(QKeySequence("Ctrl+1"))
         self.action_date_format.triggered.connect(lambda: self.open_date_format_dialog(None))
 
-        self.action_python_calc = QAction("Berechnete Spalte / Python...", self)
+        self.action_python_calc = QAction("Berechnete Spalten", self)
         self.action_python_calc.setShortcut(QKeySequence("Ctrl+E"))
+        self.action_python_calc.setToolTip(
+            "Berechnete Spalten & Python-/Polars-Transformation (Strg+E)"
+        )
         self.action_python_calc.triggered.connect(self.open_python_calc_dialog)
 
         self.action_recipe_panel = QAction("Rezept && Automatisierung...", self)
@@ -447,25 +546,75 @@ class MainWindow(QMainWindow):
             mem_group.addAction(act)
             mem_menu.addAction(act)
 
-        # Toolbar
-        toolbar = QToolBar("Hauptwerkzeugleiste", self)
-        toolbar.setMovable(False)
-        toolbar.addAction(self.action_open)
-        toolbar.addAction(self.action_save)
-        toolbar.addAction(self.action_export)
-        toolbar.addSeparator()
-        toolbar.addAction(self.action_undo)
-        toolbar.addAction(self.action_redo)
-        toolbar.addSeparator()
-        toolbar.addAction(self.action_sort)
-        toolbar.addAction(self.action_reset_filters)
-        toolbar.addAction(self.action_find)
-        toolbar.addSeparator()
-        toolbar.addAction(self.action_deduplicate)
-        toolbar.addAction(self.action_text_to_cols)
-        toolbar.addAction(self.action_python_calc)
-        toolbar.addAction(self.action_recipe_panel)
-        self.addToolBar(toolbar)
+        num_fmt_menu = view_menu.addMenu("Zahlenformat")
+        num_fmt_group = QActionGroup(self)
+        num_fmt_group.setExclusive(True)
+
+        self.action_num_fmt_international = QAction("International (1,234.56)", self)
+        self.action_num_fmt_international.setCheckable(True)
+        self.action_num_fmt_international.triggered.connect(
+            lambda: self.apply_number_display_format("international")
+        )
+
+        self.action_num_fmt_german = QAction("Deutsch (1.234,56)", self)
+        self.action_num_fmt_german.setCheckable(True)
+        self.action_num_fmt_german.triggered.connect(
+            lambda: self.apply_number_display_format("german")
+        )
+
+        self.action_num_fmt_dot_only = QAction("Nur Dezimalpunkt (1234.56)", self)
+        self.action_num_fmt_dot_only.setCheckable(True)
+        self.action_num_fmt_dot_only.triggered.connect(
+            lambda: self.apply_number_display_format("dot_only")
+        )
+
+        self.action_num_fmt_comma_only = QAction("Nur Dezimalkomma (1234,56)", self)
+        self.action_num_fmt_comma_only.setCheckable(True)
+        self.action_num_fmt_comma_only.triggered.connect(
+            lambda: self.apply_number_display_format("comma_only")
+        )
+
+        for act in (
+            self.action_num_fmt_international,
+            self.action_num_fmt_german,
+            self.action_num_fmt_dot_only,
+            self.action_num_fmt_comma_only,
+        ):
+            num_fmt_group.addAction(act)
+            num_fmt_menu.addAction(act)
+
+        # Toolbars (two permanently expanded rows so no buttons hide behind overflow '>>')
+        self.main_toolbar = QToolBar("Hauptwerkzeugleiste", self)
+        self.main_toolbar.setMovable(False)
+        self.main_toolbar.setFloatable(False)
+        self.main_toolbar.addAction(self.action_open)
+        self.main_toolbar.addAction(self.action_save)
+        self.main_toolbar.addAction(self.action_export)
+        self.main_toolbar.addSeparator()
+        self.main_toolbar.addAction(self.action_undo)
+        self.main_toolbar.addAction(self.action_redo)
+        for hist_action in (self.action_undo, self.action_redo):
+            btn = self.main_toolbar.widgetForAction(hist_action)
+            if isinstance(btn, QToolButton):
+                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.main_toolbar.addSeparator()
+        self.main_toolbar.addAction(self.action_sort)
+        self.main_toolbar.addAction(self.action_reset_filters)
+        self.main_toolbar.addAction(self.action_delete_visible_filtered)
+        self.main_toolbar.addAction(self.action_keep_only_filtered)
+        self.main_toolbar.addAction(self.action_find)
+        self.addToolBar(self.main_toolbar)
+
+        self.addToolBarBreak()
+
+        self.data_toolbar = QToolBar("Datenwerkzeugleiste", self)
+        self.data_toolbar.setMovable(False)
+        self.data_toolbar.setFloatable(False)
+        self.data_toolbar.addAction(self.action_deduplicate)
+        self.data_toolbar.addAction(self.action_text_to_cols)
+        self.data_toolbar.addAction(self.action_python_calc)
+        self.data_toolbar.addAction(self.action_recipe_panel)
+        self.addToolBar(self.data_toolbar)
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
@@ -532,6 +681,36 @@ class MainWindow(QMainWindow):
                 settings.remove("memory_custom_budget_mb")
         self._update_ram_label(force=True)
 
+    @property
+    def number_display_format(self) -> NumberDisplayFormat:
+        """Return the active global numeric display format."""
+        return self._model.number_display_format
+
+    def _init_number_display_format_from_settings(self) -> None:
+        settings = QSettings("CsvEditor", "CsvEditor")
+        saved_fmt = str(settings.value("number_display_format", "dot_only"))
+        if saved_fmt not in ("international", "german", "dot_only", "comma_only"):
+            saved_fmt = "dot_only"
+        self.apply_number_display_format(saved_fmt, persist=False)
+
+    def _sync_number_display_format_actions(self, fmt: NumberDisplayFormat) -> None:
+        self.action_num_fmt_international.setChecked(fmt == "international")
+        self.action_num_fmt_german.setChecked(fmt == "german")
+        self.action_num_fmt_dot_only.setChecked(fmt == "dot_only")
+        self.action_num_fmt_comma_only.setChecked(fmt == "comma_only")
+
+    def apply_number_display_format(
+        self,
+        fmt: NumberDisplayFormat,
+        persist: bool = True,
+    ) -> None:
+        """Apply global numeric display formatting immediately and persist in QSettings."""
+        self._model.set_number_display_format(fmt)
+        self._sync_number_display_format_actions(fmt)
+        if persist:
+            settings = QSettings("CsvEditor", "CsvEditor")
+            settings.setValue("number_display_format", fmt)
+
     def _update_ram_label(self, force: bool = False) -> None:
         if self._lock_manager.is_holding_lock and (
             time.monotonic() - self._last_lock_heartbeat >= 60.0
@@ -553,16 +732,28 @@ class MainWindow(QMainWindow):
         snap = self._model.snapshot
         has_doc = snap is not None
         has_filters = snap is not None and bool(snap.active_filters)
+        can_delete_filtered = has_filters and not self.is_read_only
+        can_undo = self._engine.can_undo()
+        can_redo = self._engine.can_redo()
+
         self.action_save.setEnabled(has_doc)
         self.action_export.setEnabled(has_doc)
-        self.action_undo.setEnabled(self._engine.can_undo())
-        self.action_redo.setEnabled(self._engine.can_redo())
+        self.action_undo.setEnabled(can_undo)
+        self.action_redo.setEnabled(can_redo)
+        undo_desc = self._engine.undo_description if can_undo else None
+        redo_desc = self._engine.redo_description if can_redo else None
+        self.action_undo.setToolTip(
+            f"Rückgängig: {undo_desc} (Strg+Z)" if undo_desc else "Rückgängig (Strg+Z)"
+        )
+        self.action_redo.setToolTip(
+            f"Wiederholen: {redo_desc} (Strg+Y)" if redo_desc else "Wiederholen (Strg+Y)"
+        )
         self.action_find.setEnabled(has_doc)
         self.action_replace.setEnabled(has_doc)
         self.action_sort.setEnabled(has_doc)
         self.action_reset_filters.setEnabled(has_filters)
-        self.action_delete_visible_filtered.setEnabled(has_filters)
-        self.action_keep_only_filtered.setEnabled(has_filters)
+        self.action_delete_visible_filtered.setEnabled(can_delete_filtered)
+        self.action_keep_only_filtered.setEnabled(can_delete_filtered)
         self.action_delete_every_nth.setEnabled(has_doc)
         self.action_deduplicate.setEnabled(has_doc)
         self.action_transform_text.setEnabled(has_doc)
@@ -768,6 +959,7 @@ class MainWindow(QMainWindow):
                 self._last_lock_heartbeat = time.monotonic()
             else:
                 self._doc_open_mode = "read_only"
+        self._model.set_phantom_enabled(self._doc_open_mode != "read_only")
         self._update_ui_state()
 
     def _open_wizard_without_prompt(self, path: Path) -> None:
@@ -832,6 +1024,7 @@ class MainWindow(QMainWindow):
             self._active_export_template = next_export_template
             self._clean_snapshot = snapshot
             self._table_view.show_all_columns()
+            self._model.set_phantom_enabled(resolved_mode != "read_only")
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
             mode_hint = (
@@ -1029,6 +1222,7 @@ class MainWindow(QMainWindow):
                 cur_snap is not None and cur_snap.visible_rows == cur_snap.total_rows
             ):
                 self._clean_snapshot = cur_snap
+            self._model.set_phantom_enabled(self._doc_open_mode != "read_only")
             self._update_ui_state()
             self.statusBar().showMessage(
                 f"Gespeichert unter {self._current_file.name}", 5000
@@ -1226,7 +1420,11 @@ class MainWindow(QMainWindow):
         if snap is None or snap.visible_rows <= 0 or not snap.columns:
             return
         cur = self._table_view.currentIndex()
-        if cur.isValid():
+        if (
+            cur.isValid()
+            and 0 <= cur.row() < snap.visible_rows
+            and 0 <= cur.column() < len(snap.columns)
+        ):
             start_col = cur.column() + 1
             start_row = cur.row()
             if start_col >= len(snap.columns):
@@ -1420,7 +1618,7 @@ class MainWindow(QMainWindow):
 
     def delete_filtered_rows_action(self, keep_instead_of_delete: bool = False) -> None:
         snap = self._model.snapshot
-        if snap is None or not snap.active_filters:
+        if snap is None or not snap.active_filters or self.is_read_only:
             return
         title = (
             "Nur gefilterte Zeilen behalten"
@@ -1543,7 +1741,9 @@ class MainWindow(QMainWindow):
         if snap is None or not snap.columns:
             return
         cur = self._table_view.currentIndex()
-        initial_col = cur.column() if cur.isValid() else 0
+        initial_col = (
+            cur.column() if (cur.isValid() and 0 <= cur.column() < len(snap.columns)) else 0
+        )
         dlg = TextToColumnsDialog(
             engine=self._engine,
             columns=snap.columns,
@@ -1755,8 +1955,15 @@ class MainWindow(QMainWindow):
 
     def _on_current_cell_changed(self, row: int, col: int) -> None:
         snap = self._model.snapshot
-        if snap is None or not (0 <= col < len(snap.columns)) or not (0 <= row < snap.visible_rows):
+        if (
+            snap is None
+            or not (0 <= col < self._model.columnCount())
+            or not (0 <= row < self._model.rowCount())
+        ):
             self._formula_bar.set_cell_context(-1, -1, "")
+            return
+        if self._model.is_phantom_cell(row, col):
+            self._formula_bar.set_cell_context(row, col, "")
             return
         idx = self._model.index(row, col)
         val = self._model.data(idx, Qt.ItemDataRole.EditRole)

@@ -571,14 +571,22 @@ def _build_preview(
                 continue
             if col_type == "integer":
                 for row_i in range(len(preview_rows)):
-                    iv = parse_int_scalar(preview_rows[row_i][col_idx])
-                    preview_rows[row_i][col_idx] = "" if iv is None else str(iv)
+                    raw_cell = preview_rows[row_i][col_idx]
+                    if not raw_cell.strip():
+                        preview_rows[row_i][col_idx] = ""
+                        continue
+                    iv = parse_int_scalar(raw_cell)
+                    preview_rows[row_i][col_idx] = raw_cell if iv is None else str(iv)
                 continue
             if col_type in ("number", "float"):
                 for row_i in range(len(preview_rows)):
-                    nv = parse_number_scalar(preview_rows[row_i][col_idx])
-                    if nv is None:
+                    raw_cell = preview_rows[row_i][col_idx]
+                    if not raw_cell.strip():
                         preview_rows[row_i][col_idx] = ""
+                        continue
+                    nv = parse_number_scalar(raw_cell)
+                    if nv is None:
+                        preview_rows[row_i][col_idx] = raw_cell
                     elif col_type == "float":
                         preview_rows[row_i][col_idx] = str(float(nv))
                     else:

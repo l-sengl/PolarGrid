@@ -68,6 +68,7 @@ ImportColumnType = Literal[
 ColumnTargetType = Literal["text", "number", "integer", "float"]
 DecimalSeparatorMode = Literal["auto", "dot", "comma"]
 UnparsableNumberPolicy = Literal["null", "keep_text"]
+NumberDisplayFormat = Literal["international", "german", "dot_only", "comma_only"]
 
 
 def noop_progress(_percent: int, _message: str) -> None:
@@ -193,6 +194,7 @@ class ColumnRef:
     ipc_path: Path | None
     physical_name: str
     dtype: pl.DataType
+    is_date: bool = False
 
 
 @dataclass(frozen=True, slots=True)

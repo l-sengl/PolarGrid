@@ -1239,3 +1239,525 @@ Aufgabe – Implementiere Phase 17 („Bugfixes and Numerals“):
 
 4. Schreibe umfassende Tests in `tests/test_numerals_and_audit_fixes.py` für den Spaltentyp-Wechsel (Import + nachträglich + Sortierung + Undo + Rezept) sowie für alle behobenen Audit-Bugs. Führe `pytest` und `ruff check` aus, bis alles grün ist.
 ```
+
+---
+
+### Phase 18 (UX-Upgrade, ~3–4 h): LibreOffice-ähnliche Spalten-Dropdowns im Import-Assistenten & Kopplung an „Alles als Text laden“
+
+* **Motivation & Ausgangslage:**
+  * Aktuell besitzt der `ImportWizardDialog` (`src/csv_editor/ui/dialogs/import_wizard.py`) nur eine einzelne globale `QComboBox` (*„Spaltentyp (Spalte A): …“*) oberhalb der Vorschautabelle. Um mehreren Spalten beim Import Typen zuzuweisen, muss der Nutzer jede Spalte einzeln anklicken und im oberen Dropdown umstellen.
+  * Zudem sind die globale Checkbox *„Alles als Text laden (erhält führende Nullen)“* (`all_as_text_check`) und die einzelnen Spaltentypen visuell und logisch entkoppelt: Aktiviert man *„Alles als Text laden“*, zeigen die Spaltenköpfe nicht explizit `Text` an, und stellt der Nutzer eine einzelne Spalte auf `Datum` oder `Standard` um, bleibt das Häkchen bei *„Alles als Text laden“* irreführenderweise aktiv.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Spalten-Dropdown direkt über jeder Vorschau-Spalte (`src/csv_editor/ui/dialogs/import_wizard.py`):**
+     * Entferne den umständlichen Einzel-Auswahl-Workflow („erst Spalte anklicken, dann oben ein einziges Dropdown umstellen“) zugunsten einer direkten **Pro-Spalte-Typauswahl über jeder Spalte** (wie in LibreOffice Calc, nur noch direkter bedienbar): Über jeder Spalte der 100-Zeilen-Vorschautabelle sitzt ein eigenes `QComboBox`-Dropdown mit allen `IMPORT_COLUMN_TYPE_OPTIONS` (`Text`, `Standard`, `Zahl (Auto)`, `Ganzzahl (Int64)`, `Dezimalzahl (Float64)`, `Datum (TMJ)`, `Datum (MTJ / US)`, `Datum (JMT)`).
+     * Technische Umsetzung sauber und performant (kein `ResizeToContents` über große Datenmengen; Vorschau bleibt auf 100 Zeilen begrenzt): z. B. eine dedizierte, fixierte Typ-Zeile direkt oberhalb der Datenzeilen (oder synchronisierte Dropdown-Kopfzeile mit `setCellWidget` in einer fixierten Kopf-/Typzeile bzw. gekoppeltem Header-Container), die beim horizontalen Scrollen und Spaltenbreiten-Ändern exakt mit den Datenspalten ausgerichtet bleibt.
+     * Jedes Spalten-Dropdown zeigt jederzeit den tatsächlich effektiven Typ der jeweiligen Spalte an.
+  2. **Konsistente Kopplung mit der Checkbox *„Alles als Text laden“* (`all_as_text_check`):**
+     * **Solange *„Alles als Text laden“* aktiv ist:** Jedes Spalten-Dropdown zeigt `Text` (`"text"`) an, und alle Spalten werden als `pl.String` importiert.
+     * **Nutzer setzt das Häkchen *„Alles als Text laden“*:** Alle Spalten-Dropdowns springen sofort auf `Text` (vorherige Einzel-Overrides werden auf Text vereinheitlicht) und die Vorschau aktualisiert sich entsprechend.
+     * **Nutzer stellt eine beliebige Spalte im Spalten-Dropdown um** (z. B. von `Text` auf `Datum (TMJ)`, `Standard`, `Zahl`, `Ganzzahl` oder `Dezimalzahl`), während *„Alles als Text laden“* aktiv ist:
+       * Das Häkchen bei *„Alles als Text laden“* verschwindet automatisch (`all_as_text=False`), **ohne** die anderen Spalten unbeabsichtigt zurückzusetzen.
+       * Alle *übrigen* Spalten behalten dabei ihren bisherigen sichtbaren Zustand (`Text` -> explizit `"text"` in `column_types`), während die geänderte Spalte den neu gewählten Typ erhält (z. B. `"date_dmy"`, `"auto"`, `"number"`). Damit stimmt das Import-Ergebnis exakt 1:1 mit allen sichtbaren Spalten-Dropdowns überein.
+     * **Nutzer entfernt das Häkchen *„Alles als Text laden“* manuell:** Alle Spalten, die bislang pauschal auf `Text` standen, wechseln auf `Standard` (`"auto"`), sodass für alle Spalten wieder die automatische Typisierung greift (oder der Nutzer einzelne Spalten gezielt anpassen kann).
+     * **Rückkopplung (alle Spalten manuell auf `Text`):** Stellt der Nutzer manuell auch die letzte Nicht-Text-Spalte auf `Text`, sodass sämtliche Spalten auf `Text` stehen, wird *„Alles als Text laden“* wieder synchron angehakt (Signal-rekursionsfrei über `_updating_controls`).
+  3. **Schnittstellen- & Engine-Kompatibilität (`types.py`, `importer.py`, `sniffer.py`):**
+     * Keine Änderungen an bestehenden öffentlichen Signaturen in `types.py` oder `csv_engine.py`.
+     * `ImportWizardDialog.get_config()` und `ImportWizardDialog.set_column_type(col_idx, col_type)` bleiben abwärtskompatibel erhalten (inkl. automatischer Synchronisation des jeweiligen Spalten-Dropdowns und der `all_as_text`-Checkbox).
+     * Prüfe in `importer.py` (Gang 1 & Gang 2), dass eine Mischung aus `all_as_text=False`, expliziten `"text"`-Spalten und einzelnen `"auto"`- / `"date_*"`- / `"number"`-Spalten identisch und verlustfrei importiert wird (insbesondere Erhalt führender Nullen in `"text"`-Spalten).
+
+* **Akzeptanzkriterien:**
+  1. Über jeder Spalte in der Import-Vorschau befindet sich ein eigenes Typ-Dropdown, das sich direkt ohne vorherige Spaltenselektion bedienen lässt und beim horizontalen Scrollen exakt ausgerichtet bleibt.
+  2. Ist *„Alles als Text laden“* aktiv, zeigen alle Spalten-Dropdowns `Text` an und `get_config().all_as_text` ist `True`.
+  3. Stellt der Nutzer bei aktiver Checkbox eine einzelne Spalte auf `Datum`, `Standard` oder `Zahl` um, wird *„Alles als Text laden“* automatisch deaktiviert (`False`), die geänderte Spalte erhält den gewählten Typ, und alle anderen Spalten bleiben weiterhin als `Text` markiert und importiert.
+  4. Aktiviert der Nutzer *„Alles als Text laden“* erneut, werden alle Spalten-Dropdowns wieder auf `Text` gesetzt.
+  5. UI- und Engine-Tests (u. a. in `tests/test_import_wizard_column_dropdowns.py` bzw. bestehenden Import-Wizard-Tests) sowie `pytest` und `ruff check` laufen vollständig grün; `ui/` bleibt `pyarrow`-frei, `engine/` bleibt `PySide6`-frei.
+
+#### Copy-Paste-Prompt für Phase 18 (LibreOffice-ähnliche Spalten-Dropdowns im Import-Assistenten)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 18) sowie `src/csv_editor/ui/dialogs/import_wizard.py`, `src/csv_editor/engine/types.py`, `src/csv_editor/engine/sniffer.py` und `src/csv_editor/engine/importer.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 18 (LibreOffice-ähnliche Spalten-Dropdowns im Import-Assistenten):
+
+1. Pro-Spalte-Dropdowns in `ImportWizardDialog` (`src/csv_editor/ui/dialogs/import_wizard.py`):
+   - Ersetze die bisherige einzelne Spaltentyp-ComboBox durch je ein eigenes Typ-Dropdown direkt über jeder Spalte der Import-Vorschau (alle `IMPORT_COLUMN_TYPE_OPTIONS`), sauber ausgerichtet beim Scrollen und bei wechselnder Spaltenanzahl (z. B. nach Änderung des Trennzeichens).
+   - Halte `set_column_type(col_idx, col_type)` und `get_config()` vollständig abwärtskompatibel.
+
+2. Bidirektionale Synchronisation mit `all_as_text_check` („Alles als Text laden“):
+   - Solange `all_as_text_check` aktiv ist, stehen alle Spalten-Dropdowns auf `Text`.
+   - Aktiviert der Nutzer `all_as_text_check`, werden alle Spalten-Dropdowns auf `Text` gesetzt.
+   - Ändert der Nutzer ein einzelnes Spalten-Dropdown von `Text` auf `Standard`, `Datum (...)` oder einen Zahlentyp, wird `all_as_text_check` automatisch deaktiviert; die übrigen Spalten bleiben explizit auf `Text` (`column_types[i] = "text"`), während die geänderte Spalte den neu gewählten Typ bekommt.
+   - Deaktiviert der Nutzer `all_as_text_check` manuell, wechseln pauschal als Text markierte Spalten auf `Standard` (`"auto"`).
+   - Stellen alle Spalten-Dropdowns wieder `Text` dar, synchronisiere `all_as_text_check` rekursionsfrei zurück auf angehakt.
+
+3. Verifiziere die Import-Semantik in `importer.py` (Gang 1 & Gang 2) für gemischte `column_types` bei `all_as_text=False` (führende Nullen in `"text"`-Spalten bleiben strikt erhalten).
+
+4. Schreibe `pytest-qt`-Tests für alle Interaktionen (Dropdown pro Spalte, Checkbox an/aus, Einzelspalte auf Datum/Standard umstellen -> Checkbox geht aus & andere Spalten bleiben Text, Import-End-to-End) und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 19 (UX-Upgrade, ~4–5 h): Calc-ähnlicher freier Arbeitsbereich (10 Phantomspalten rechts & 10 Phantomzeilen unten mit Lazy-Materialisierung)
+
+* **Motivation & Ausgangslage:**
+  * Aktuell endet das Grid in `VirtualCsvTableModel` / `SpreadsheetTableView` hart an der letzten Spalte und letzten Zeile der CSV. Möchte der Nutzer rechts neben einer Tabelle schnell eine Hilfsspalte/Formel eintippen oder unten eine neue Zeile anfügen, muss er bisher zuerst explizit *„Spalte einfügen“* bzw. *„Zeile einfügen“* auslösen.
+  * In LibreOffice Calc stehen rechts und unten stets leere Zellen bereit, die man direkt anklicken, per Tab/Pfeiltasten erreichen und sofort beschreiben kann — ohne dass leere, unbenutzte Spalten oder Zeilen den Speicher belasten oder beim CSV-Export landen.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Virtuelle Phantom-Spalten & -Zeilen im `VirtualCsvTableModel` (`src/csv_editor/ui/table_model.py`):**
+     * Ergänze Konstanten `PHANTOM_EXTRA_COLS = 10` und `PHANTOM_EXTRA_ROWS = 10` (im Read-Only-Modus / ohne geladenen Snapshot = `0`).
+     * Führe explizite Properties & Hilfsmethoden ein: `data_row_count`, `data_col_count`, `is_phantom_row(row)`, `is_phantom_col(col)` und `is_phantom_cell(row, col)`.
+     * `rowCount()` liefert `data_row_count + phantom_rows`, `columnCount()` liefert `data_col_count + phantom_cols` (sobald ein Dokument im beschreibbaren Modus geöffnet ist).
+     * **0 Bytes RAM & `< 1 µs` Fast-Path:** `data()` gibt für jede Phantom-Zelle sofort `""` zurück (ohne `PageCache`-Zugriff und ohne Hintergrund-Fetch).
+     * **Visuelle Abgrenzung im Header:** `headerData()` zeigt für Phantom-Spalten den reinen Excel-Spaltenbuchstaben (`D`, `E`, …, `M`) und für Phantom-Zeilen die Zeilennummer in dezent abgesetzter Farbe (`ForegroundRole`, z. B. gedämpftes Grau), sodass das Ende der echten CSV-Daten auf den ersten Blick erkennbar ist.
+  2. **Atomare Lazy-Materialisierung in der Engine (`src/csv_editor/engine/csv_engine.py`):**
+     * Ergänze eine neue Methode (ohne bestehende Signaturen zu ändern!), z. B. `materialize_and_set_cells(edits, target_min_rows=None, target_min_cols=None, ...)` (oder intern atomares Erweitern in `set_cells` / `paste_tsv_block` bei expliziter Freigabe), die **in einem einzigen Undo-Schritt (`TableSnapshot`)**:
+       * Fehlende Spalten bis einschließlich der beschriebenen Phantomspalte (inkl. eventueller übersprungener Zwischenspalten, z. B. Tippen in `F` bei Daten bis `C` -> legt `D`, `E`, `F` an) in **O(1)** als leere logische `ColumnRef(ipc_path=None, dtype=pl.String())` mit Standardnamen (`Spalte_N`) anlegt — 0 zusätzliche Daten-Batches im RAM, selbst bei 10M Zeilen `< 1 ms`.
+       * Fehlende Zeilen bis einschließlich der beschriebenen Phantomzeile (inkl. übersprungener Zwischenzeilen) als synthetische Zeilen (`INSERTED_ROW_BIT`) anhängt.
+       * Den oder die eingetippten Werte bzw. Calc-Formeln (`=...`) direkt ins `EditOverlay` schreibt und entsprechende `RecipeStep`s aufzeichnet.
+     * **Kein versehentliches Erzeugen:** Wird eine Phantom-Zelle nur angeklickt, mit `Esc` verlassen oder leer (`""` / `None`) bestätigt, wird **nichts** materialisiert.
+     * Sobald eine Phantom-Spalte/-Zeile materialisiert wurde, rücken rechts bzw. unten automatisch wieder `10` neue leere Phantom-Spalten/-Zeilen nach.
+     * **Performance-Schutz bei 10M Zeilen (untere Phantomzeile):** Stelle sicher, dass das Anhängen einer Zeile bei sehr großen Tabellen (z. B. `> 500_000` Zeilen) das UI nicht blockiert (z. B. per `QThreadPool`-Worker oder O(1)-Append-Handling).
+  3. **Saubere Abgrenzung in View, Shortcuts & Menüs (`src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/main_window.py`):**
+     * Prüfe alle Stellen, die bisher `model.rowCount()` / `model.columnCount()` nutzen, und stelle gezielt auf `data_row_count` / `data_col_count` um, wo echte Daten gemeint sind:
+       * `Ctrl+A` (markiert echte Tabelle), `Ctrl+End` (springt ans Ende der echten Daten), Statusleiste & Auswahlstatistik, Frozen-Columns-Grenze, Spalten-Verstecken.
+       * Kontextmenüs auf Phantom-Spaltenköpfen und Phantom-Zeilenköpfen deaktivieren unpassende Aktionen (AutoFilter, Sortieren, Spaltentyp ändern, Duplikate, Spalte löschen/umbenennen) bzw. zeigen keine Fehler.
+     * **Einfügen (`Ctrl+V`) & Auto-Fill über den Rand hinaus:** Fügt der Nutzer einen TSV-Block ab einer Phantom-Zelle oder über die rechte/untere Datenkante hinaus ein, materialisiert die Engine genau die benötigten Spalten/Zeilen in einem Undo-Schritt.
+     * **Export-Garantie:** `export_snapshot_to_csv` exportiert weiterhin ausschließlich `snapshot.columns` und `snapshot.total_rows` — unbenutzte Phantom-Spalten/-Zeilen landen niemals in der CSV-Datei.
+
+* **Akzeptanzkriterien:**
+  1. Rechts von jeder geöffneten (beschreibbaren) Tabelle werden `10` leere Phantomspalten und unten `10` leere Phantomzeilen angezeigt — ohne messbaren RAM- oder Performance-Overhead (`< 1 µs` in `data()`, 0 extra IPC-Writes).
+  2. Anklicken, Durchtabben oder Abbrechen (`Esc`) bzw. leeres Bestätigen in Phantom-Zellen verändert weder `TableSnapshot` noch Undo-Stack noch Export.
+  3. Tippen eines Werts oder einer Formel (`=A1+B1`) in eine Phantomspalte (auch unter Überspringen leerer Zwischenspalten) legt die Spalte(n) in O(1) an, schreibt den Wert, lässt sich mit einem einzigen `Ctrl+Z` vollständig rückgängig machen und schiebt rechts wieder 10 neue Phantomspalten nach.
+  4. Tippen in eine Phantomzeile unten (oder in die Ecke unten rechts) materialisiert Zeilen (und ggf. Spalten) + Wert in einem Undo-Schritt; im Read-Only-Modus werden keine Phantom-Bereiche zur Bearbeitung angeboten.
+  5. `Ctrl+A`, `Ctrl+End`, Statusleiste, AutoFilter/Sortierung und CSV-Export arbeiten unverändert exakt auf den echten Daten; alle neuen und bestehenden `pytest`-Tests sowie `ruff check` laufen grün (`engine/` Qt-frei, `ui/` `pyarrow`-frei).
+
+#### Copy-Paste-Prompt für Phase 19 (10 Phantomspalten rechts & 10 Phantomzeilen unten)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 19) sowie `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/ui/main_window.py` und `src/csv_editor/engine/csv_engine.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/engine/` komplett frei von `PySide6`, `src/csv_editor/ui/` komplett frei von `pyarrow`, und achte auf `< 1 µs` Cache-Hit-Zeit in `VirtualCsvTableModel.data()`.
+
+Aufgabe – Implementiere Phase 19 (10 Phantomspalten rechts & 10 Phantomzeilen unten mit Lazy-Materialisierung):
+
+1. `VirtualCsvTableModel` (`src/csv_editor/ui/table_model.py`):
+   - Füge `PHANTOM_EXTRA_COLS = 10` und `PHANTOM_EXTRA_ROWS = 10` hinzu (deaktivierbar bzw. `0` im Read-Only-Modus oder ohne geladenes Dokument).
+   - Biete `data_row_count`, `data_col_count`, `is_phantom_row(r)`, `is_phantom_col(c)` und `is_phantom_cell(r, c)`.
+   - Liefere für Phantom-Zellen in `data()` direkt `""` ohne Cache-/Worker-Aufruf; stelle Phantom-Header (reine Spaltenbuchstaben / Zeilennummern) in `headerData()` visuell dezent abgesetzt dar.
+   - Materialisiere in `setData()` nur bei nicht-leerer Eingabe in einer Phantom-Zelle atomar die fehlenden Spalten/Zeilen + Wert (leere Eingaben erzeugen nichts).
+
+2. Atomare Materialisierung in `CsvEngine` (`src/csv_editor/engine/csv_engine.py`):
+   - Ergänze eine atomare Methode (z. B. `materialize_and_set_cells`), die benötigte Zwischenspalten (`ColumnRef(ipc_path=None, dtype=pl.String())` in O(1), Namen `Spalte_N`), benötigte Zeilen (`INSERTED_ROW_BIT`) und die Zellwerte/Formeln in EINEM einzigen Undo-Snapshot speichert.
+   - Unterstütze auch `paste_tsv_block` über die rechte/untere Kante bzw. beginnend in Phantom-Zellen sauber in einem Undo-Schritt.
+
+3. `SpreadsheetTableView` & `MainWindow` (`table_view.py`, `main_window.py`):
+   - Stelle alle Daten-bezogenen Stellen (`Ctrl+A`, `Ctrl+End`, Statusleiste, Spalten-/Zeilen-Kontextmenüs, Frozen-Columns, Export) sauber auf `data_row_count` / `data_col_count` bzw. Phantom-Guards um, während Navigation (Pfeiltasten, Tab, Enter), Tippen und Paste in Phantom-Zellen nahtlos funktionieren.
+   - Deaktiviere Phantom-Bereiche automatisch im Read-Only-Modus (`_doc_open_mode == "read_only"`).
+
+4. Schreibe umfassende Tests (Engine + `pytest-qt` für 10 Phantomspalten/-zeilen, Lücken-Materialisierung, 1-Schritt-Undo, Esc/Leer-No-Op, Ctrl+A/Ctrl+End, Export ohne Phantom-Daten, Read-Only) und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 20 (UX-Polishing & Bugfix, ~3–4 h): Globale Zahlenformat-Ansicht, Calc-Zellausrichtung (Text links / Zahlen & Datum rechts) & DateFormatDialog-Scrollbar-Fix
+
+* **Motivation & Ausgangslage:**
+  1. **Globale Zahlenformat-Darstellung unter *Ansicht*:** Aktuell werden numerische Spalten (`Int64` / `Float64`) im Grid stets mit Python-`str()` (also mit Dezimalpunkt ohne Tausendertrennzeichen, z. B. `1234.5`) angezeigt. Im deutschsprachigen und internationalen Umfeld soll der Nutzer global umschalten können, wie Zahlen im Grid dargestellt werden — ohne die darunterliegenden Rohdaten zu verfälschen.
+  2. **LibreOffice-Calc-Ausrichtung zur sofortigen Typ-Erkennung:** Bisher sind alle Zellen unabhängig vom Datentyp gleich ausgerichtet. In LibreOffice Calc sind **Texte immer linksbündig** und **Zahlen (`Int64`, `Float64`) sowie Daten (`Date`) immer rechtsbündig** — so erkennt der Nutzer auf einen Blick, ob eine Spalte/Zelle tatsächlich als Zahl/Datum oder als Text vorliegt.
+  3. **Bug in der Scrollleiste im Datumsformat-Dialog (`DateFormatDialog`):** In der Preset-Liste (`preset_list`) von `src/csv_editor/ui/dialogs/date_format_dialog.py` verhält sich die vertikale Scrollleiste unter Windows/PySide6 fehlerhaft (am oberen Rand springt sie nach ganz unten und umgekehrt).
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Globale Einstellung *Ansicht → Zahlenformat* (`src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/engine/types.py`):**
+     * Definiere `NumberDisplayFormat = Literal["international", "german", "dot_only", "comma_only"]` mit den 4 Optionen im neuen Untermenü **Ansicht → Zahlenformat** (exklusive `QActionGroup`, persistent gespeichert via `QSettings("CsvEditor", "CsvEditor")` unter `"number_display_format"`):
+       * **International (`1,234.56`)** — Komma als Tausender-, Punkt als Dezimaltrennzeichen (`"international"`)
+       * **Deutsch (`1.234,56`)** — Punkt als Tausender-, Komma als Dezimaltrennzeichen (`"german"`)
+       * **Nur Dezimalpunkt (`1234.56`)** — ohne Tausendertrennzeichen, Punkt als Dezimaltrennzeichen (`"dot_only"`)
+       * **Nur Dezimalkomma (`1234,56`)** — ohne Tausendertrennzeichen, Komma als Dezimaltrennzeichen (`"comma_only"`)
+     * **Formatierung rein in `VirtualCsvTableModel.data()` (`DisplayRole`) in `< 1 µs`:**
+       * Formatiere ausschließlich echte numerische Werte (`int`, `float`, nicht `bool`) gemäß dem aktiven `NumberDisplayFormat` (inkl. negativer Zahlen und wissenschaftlicher/Nachkomma-Werte ohne Genauigkeitsverlust).
+       * `str`-Werte (z. B. Spalten vom Typ `Text` oder bewusst als Text geladene PLZ/IDs wie `"000123"`) bleiben **vollständig unverändert**.
+       * `EditRole` (beim Bearbeiten per `F2` / Doppelklick) liefert einen sauber editierbaren Wert ohne störende Tausendertrennzeichen (und passt bei `"german"` / `"comma_only"` auf Wunsch das Dezimalkomma an — `coerce_value_for_column_dtype` parst beide Schreibweisen verlustfrei zurück).
+       * Beim Umschalten im Menü *Ansicht → Zahlenformat* aktualisiert `VirtualCsvTableModel` den sichtbaren Viewport sofort via `dataChanged` ohne Cache-Invalidierung oder Engine-Neuberechnung.
+  2. **Typ-abhängige Zellausrichtung wie in LibreOffice Calc (`table_model.py`, `types.py`, `importer.py`, `dates.py`, `numbers.py`):**
+     * Ergänze in `ColumnRef` (`types.py`) abwärtskompatibel das optionale Default-Feld `is_date: bool = False` (bestehende Konstruktoren bleiben 100 % kompatibel).
+     * Setze `is_date=True` bei:
+       * Import mit explizitem Datums-Spaltentyp (`date_dmy`, `date_mdy`, `date_ymd`) in `importer.py` (Gang 1 & Gang 2),
+       * Nachträglicher Datumsumwandlung in `apply_date_conversion_op` (`dates.py`).
+     * Setze `is_date=False`, wenn eine Spalte per `convert_column_type` explizit auf `Text` oder `Zahl` umgestellt wird (`numbers.py`).
+     * Implementiere `Qt.ItemDataRole.TextAlignmentRole` in `VirtualCsvTableModel.data()` (O(1), `< 1 µs` ohne Disk-I/O):
+       * **`int` / `float` (nicht `bool`):** `Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter`.
+       * **Datumsspalten (`col.is_date == True`, für nicht-leere erkannte Datumswerte):** `Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter`.
+       * **Als `Text` formatierte Werte (`str` in Textspalten bzw. nicht-numerischer Freitext im `EditOverlay`):** `Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter`.
+     * Prüfe zusätzlich, dass das Frozen-Columns-Overlay (`_FrozenOverlayTableView`) die Ausrichtung automatisch über dasselbe `VirtualCsvTableModel` übernimmt.
+  3. **Bugfix Scrollleiste im `DateFormatDialog` (`src/csv_editor/ui/dialogs/date_format_dialog.py`):**
+     * Analysiere und behebe das Sprungverhalten der Scrollleiste in `DateFormatDialog` (am oberen Anschlag Sprung nach ganz unten und umgekehrt unter Windows / PySide6):
+       * Stelle `self.preset_list` (`QListWidget`) und `self.preview_table` (`QTableWidget`) auf `QAbstractItemView.ScrollMode.ScrollPerPixel` um, aktiviere `setUniformItemSizes(True)` und setze sinnvolle Scroll-Schrittweiten (`singleStep`), um Windows-11-Style-Slider-Sprünge bei kleinen Item-Bereichen auszuschließen.
+       * Stelle sicher, dass `QListWidget` weder per Mausrad noch per Scrollbar-Drag/Klick oder Signal-Rückkopplung am oberen/unteren Ende umbricht oder zurückspringt.
+       * Bereinige zugleich den doppelten `_refresh_preview()`-Aufruf in `_on_preset_selected` (Signale beim Synchronisieren von `target_format_edit` sauber über `_syncing_preset` absichern).
+
+* **Akzeptanzkriterien:**
+  1. Unter **Ansicht → Zahlenformat** stehen alle 4 Modi (*International*, *Deutsch*, *Nur Dezimalpunkt*, *Nur Dezimalkomma*) als exklusive Auswahl zur Verfügung, werden in `QSettings` gespeichert und aktualisieren alle numerischen Zellen sofort live ohne Datenänderung.
+  2. `Text`-Zellen bleiben vom Zahlenformat unberührt und werden immer **linksbündig** angezeigt; `Int64`, `Float64` und als Datum typisierte/konvertierte Spalten werden immer **rechtsbündig** angezeigt (inkl. Frozen Columns).
+  3. `VirtualCsvTableModel.data()` bleibt bei Cache-Hit `< 1 µs` ohne Disk-I/O oder Rust-FFI (`ui/` bleibt `pyarrow`-frei, `engine/` bleibt `PySide6`-frei).
+  4. Im `DateFormatDialog` lässt sich die Zielformat-Liste (`preset_list`) und Vorschautabelle flüssig bis ganz nach oben und ganz nach unten scrollen, ohne dass die Scrollleiste an den Rändern umspringt.
+  5. Alle neuen Tests (Zahlenformatierung inkl. negativer Werte & Textschutz, Ausrichtung für Text/Int/Float/Date, Persistenz, `DateFormatDialog`-Scrollbar-Test) sowie `pytest` und `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 20 (Zahlenformat-Ansicht, Calc-Ausrichtung & DateFormatDialog-Scrollbar-Fix)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 20) sowie `src/csv_editor/engine/types.py`, `src/csv_editor/ui/table_model.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/dialogs/date_format_dialog.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/dates.py` und `src/csv_editor/engine/numbers.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 20 (Globale Zahlenformat-Ansicht, Calc-Ausrichtung & DateFormatDialog-Scrollbar-Fix):
+
+1. Globales Zahlenformat unter „Ansicht“ (`types.py`, `main_window.py`, `table_model.py`):
+   - Füge `NumberDisplayFormat = Literal["international", "german", "dot_only", "comma_only"]` hinzu.
+   - Erstelle im Menü `&Ansicht` ein Untermenü „Zahlenformat“ mit exklusiver `QActionGroup` für: International (`1,234.56`), Deutsch (`1.234,56`), Nur Dezimalpunkt (`1234.56`) und Nur Dezimalkomma (`1234,56`), persistent über `QSettings("CsvEditor", "CsvEditor")`.
+   - Formatiere in `VirtualCsvTableModel.data()` (`DisplayRole`) echte `int`/`float`-Werte (nicht `bool`, nicht `str`) in `< 1 µs` gemäß dem gewählten Format; aktualisiere den Viewport bei Wechsel sofort per `dataChanged`.
+
+2. LibreOffice-Calc-Ausrichtung (`types.py`, `importer.py`, `dates.py`, `numbers.py`, `table_model.py`):
+   - Ergänze `ColumnRef` abwärtskompatibel um `is_date: bool = False` und pflege dieses Flag bei Datums-Import (`date_dmy`/`date_mdy`/`date_ymd`), `apply_date_conversion_op` (`True`) sowie `convert_column_type` (`False`).
+   - Implementiere `Qt.ItemDataRole.TextAlignmentRole` in `VirtualCsvTableModel.data()`: Textwerte linksbündig (`AlignLeft | AlignVCenter`), `int`/`float` sowie Datumsspalten (`is_date=True`) rechtsbündig (`AlignRight | AlignVCenter`).
+
+3. Bugfix Scrollleiste in `DateFormatDialog` (`src/csv_editor/ui/dialogs/date_format_dialog.py`):
+   - Behebe das fehlerhafte Umspringen der vertikalen Scrollleiste am oberen/unteren Rand (u. a. `ScrollPerPixel`, `setUniformItemSizes(True)`, saubere Scrollbar-Schrittweiten, Prüfung von Wheel-/Drag-/Selection-Verhalten unter Windows/PySide6) und vermeide doppeltes `_refresh_preview()` in `_on_preset_selected`.
+
+4. Schreibe Tests für alle 4 Zahlenformate (inkl. Text-Schutz), die Zellausrichtung (Text vs. Int/Float/Date), `QSettings`-Persistenz sowie den `DateFormatDialog`-Scrollbar-Fix; führe `pytest` und `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 21 (UI-Polishing, ~1–1,5 h): Kompakte Toolbar mit Filter-Lösch-Buttons („Angezeigte / Versteckte Reihen löschen“) & zweizeiligem Layout ohne Überlauf
+
+* **Motivation & Ausgangslage:**
+  * Die beiden schnellen Filter-Massenaktionen *„Gefilterte Zeilen löschen“* (`action_delete_visible_filtered`) und *„Nicht sichtbare Zeilen löschen (nur gefilterte behalten)“* (`action_keep_only_filtered`) existieren bereits voll funktionsfähig in Engine (`CsvEngine.delete_filtered_rows`) und Menü *Daten*, sind aber noch nicht direkt als Buttons in der oberen Werkzeugleiste erreichbar.
+  * Gleichzeitig belegen lange Button-Beschriftungen (*„Rückgängig“*, *„Wiederholen“*, *„Speichern unter / Exportieren...“*, *„Berechnete Spalte / Python...“*) viel horizontale Breite, sodass eine einzeilige `QToolBar` auf normalen Bildschirmbreiten Buttons hinter dem `>>`-Überlauf-Pfeil versteckt.
+
+* **Lösungsdesign & Teilpakete (`src/csv_editor/ui/main_window.py`):**
+  1. **Zwei neue Filter-Lösch-Buttons in der oberen Werkzeugleiste:**
+     * **„Angezeigte Reihen löschen“** (verknüpft mit `delete_filtered_rows_action(keep_instead_of_delete=False)` — löscht alle Zeilen, die unter dem aktuellen Filter bzw. der aktiven Filter-Kombination angezeigt werden).
+     * **„Versteckte Reihen löschen“** (verknüpft mit `delete_filtered_rows_action(keep_instead_of_delete=True)` — löscht alle aktuell ausgeblendeten/nicht gefilterten Zeilen und behält nur die angezeigten).
+     * **Enable-/Disable-Logik:** Beide Buttons sind **ausgegraut (`setEnabled(False)`)**, solange kein Dokument geladen ist, kein Filter aktiv ist (`not has_filters`) oder das Dokument im Read-Only-Modus geöffnet ist. Sobald mindestens ein Filter aktiv ist (und beschreibbar), werden beide aktiv.
+     * Sprechende Tooltips erklären klar die Wirkung (inkl. Hinweis auf O(1)-Undo via `Strg+Z`).
+  2. **Kompaktere Beschriftungen & Pfeil-Symbole für mehr Platz:**
+     * **„Rückgängig“ & „Wiederholen“:** In der Toolbar als kompakte **Pfeil-Symbole** (z. B. `↩` / `↪` bzw. saubere Vektor-/Theme-Pfeil-Icons) ohne ausgeschriebenen Text, aber mit aussagekräftigem **Tooltip** (`"Rückgängig (Strg+Z)"` / `"Wiederholen (Strg+Y)"`, idealerweise inkl. letzter Schrittbeschreibung). Im Menü *Bearbeiten* bleiben die ausgeschriebenen Namen *„Rückgängig“* / *„Wiederholen“* erhalten.
+     * **`action_export`:** Kürzen von *„Speichern unter / Exportieren...“* auf **„Speichern unter“** (Tooltip: `"Speichern unter / Exportieren (Strg+Umschalt+S)"`).
+     * **`action_python_calc`:** Kürzen von *„Berechnete Spalte / Python...“* auf **„Berechnete Spalten“** (Tooltip: `"Berechnete Spalten & Python-/Polars-Transformation (Strg+E)"`).
+  3. **Zweizeilige, standardmäßig ausgeklappte Toolbar (falls eine Zeile nicht reicht):**
+     * Prüfe die Gesamtbreite bei normaler Fenstergröße (z. B. `1280 px`): Passt alles nicht übersichtlich und ohne `>>`-Überlauf in eine Zeile, teile die Werkzeugleiste logisch per `self.addToolBarBreak()` in **zwei fest eingeblendete, standardmäßig vollständig ausgeklappte Zeilen** (z. B. Zeile 1: Datei-Aktionen + Undo/Redo-Pfeile + Sortieren/Filter/Angezeigte & Versteckte Reihen löschen/Suchen; Zeile 2: Daten-/Spalten-Werkzeuge wie Duplikate, Text in Spalten, Berechnete Spalten, Rezept).
+     * Beide Leisten sind standardmäßig sichtbar und `setMovable(False)`, sodass kein Button hinter einem Überlauf-Pfeil verschwindet.
+
+* **Akzeptanzkriterien:**
+  1. Oben in der Werkzeugleiste befinden sich die Buttons **„Angezeigte Reihen löschen“** und **„Versteckte Reihen löschen“**; beide sind ohne aktiven Filter (und im Read-Only-Modus) ausgegraut und werden bei aktivem Filter (einzelner Filter oder Filter-Serie) sofort aktiv und führen die korrekte Löschung inkl. Undo aus.
+  2. **Rückgängig** und **Wiederholen** erscheinen in der Toolbar platzsparend als Pfeil-Symbole mit klaren Tooltips (im Menü *Bearbeiten* weiterhin mit vollem Namen).
+  3. Die Beschriftungen lauten **„Speichern unter“** (statt *„Speichern unter / Exportieren...“*) und **„Berechnete Spalten“** (statt *„Berechnete Spalte / Python...“*).
+  4. Bei Standard-Fensterbreite sind sämtliche Toolbar-Buttons vollständig sichtbar (kein versteckter `>>`-Überlauf — bei Bedarf zweizeilig per `addToolBarBreak()` und standardmäßig ausgeklappt).
+  5. `pytest-qt`-Tests prüfen Vorhandensein, Beschriftung, Tooltips, Enable/Disable-Zustand (ungefiltert vs. gefiltert vs. Read-Only) sowie die Ausführung beider Lösch-Buttons; `pytest` und `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 21 (Kompakte Toolbar & Filter-Lösch-Buttons)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 21) sowie `src/csv_editor/ui/main_window.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 21 (Kompakte Toolbar & Filter-Lösch-Buttons):
+
+1. Filter-Lösch-Buttons in der Werkzeugleiste (`src/csv_editor/ui/main_window.py`):
+   - Füge die Buttons „Angezeigte Reihen löschen“ (`delete_filtered_rows_action(keep_instead_of_delete=False)`) und „Versteckte Reihen löschen“ (`delete_filtered_rows_action(keep_instead_of_delete=True)`) oben in die Toolbar ein.
+   - Stelle sicher, dass beide ausgegraut sind, solange kein Filter aktiv ist (oder kein Dokument geladen / Read-Only-Modus aktiv), und bei aktivem Filter (auch kombinierten Filtern) zuverlässig funktionieren.
+
+2. Kompakte Toolbar-Labels & Pfeil-Symbole:
+   - Stelle „Rückgängig“ und „Wiederholen“ in der Toolbar als kleine Pfeil-Symbole mit aussagekräftigen Tooltips dar (im Menü *Bearbeiten* bleiben die vollen Texte).
+   - Benenne den Toolbar-/Aktions-Text um: „Speichern unter / Exportieren...“ -> „Speichern unter“ und „Berechnete Spalte / Python...“ -> „Berechnete Spalten“ (mit beschreibenden Tooltips).
+
+3. Zweizeiliges, standardmäßig ausgeklapptes Toolbar-Layout (bei Platzbedarf):
+   - Gliedere die Toolbar bei Bedarf sauber mit `self.addToolBarBreak()` in zwei standardmäßig vollständig sichtbare Zeilen (ohne `>>`-Überlauf bei normaler Fensterbreite, `setMovable(False)`).
+
+4. Schreibe `pytest-qt`-Tests für die neuen Toolbar-Buttons (Disabled ohne Filter, Enabled mit Filter, Löschverhalten für angezeigte vs. versteckte Reihen inkl. Undo, Labels/Tooltips) und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 22 (Workflow-Upgrade, ~2 h): „Datei → Neue CSV“ (`Strg+N`) für leere Arbeitsblätter von Grund auf
+
+* **Motivation & Ausgangslage:**
+  * Aktuell lässt sich im Editor nur eine bereits existierende CSV-Datei über *Datei → Öffnen…* laden. Möchte der Nutzer schnell eine neue Tabelle von Grund auf anlegen (oder Daten aus der Zwischenablage in eine leere CSV einfügen und speichern), fehlt unter *Datei* der Menüpunkt **„Neue CSV“** (`Strg+N`).
+  * In Kombination mit Phase 19 (10 Phantomspalten rechts & 10 Phantomzeilen unten) ermöglicht *Datei → Neue CSV* ein echtes LibreOffice-Calc-Erlebnis: leeres Arbeitsblatt öffnen, direkt in `A1` lostippen oder per `Strg+V` einfügen und per `Strg+S` als neue CSV speichern.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Engine-Methode `CsvEngine.new_document(...)` (`src/csv_editor/engine/csv_engine.py`):**
+     * Ergänze eine neue öffentliche Methode (ohne bestehende Signaturen zu verändern):
+       `new_document(self, columns: list[str] | None = None, initial_rows: int = 0) -> TableSnapshot`.
+     * Setzt den Dokumentzustand sauber zurück (Undo-/Redo-Stack, `EditOverlay`, Formeln, aktive Filter/Sortierungen, Rezept-Aufzeichnung und nicht mehr referenzierte `TempStore`-Dateien).
+     * Erzeugt ein beschreibbares `TableSnapshot`:
+       * Mit `columns=None` und `initial_rows=0`: komplett leeres Dokument (`columns=()`, `total_rows=0`, `visible_rows=0`), das in der UI direkt über die 10×10 Phantomzellen aus Phase 19 beschreibbar ist (sobald in eine Zelle getippt oder eingefügt wird, werden nur die tatsächlich genutzten Spalten und Zeilen materialisiert).
+       * Mit optional vorgegebenen Spaltennamen (`columns=["Spalte_1", ...]`) legt es entsprechende `ColumnRef(ipc_path=None, dtype=pl.String())` an.
+  2. **Menüpunkt *Datei → Neue CSV* (`Strg+N`) & sauberer Lifecycle (`src/csv_editor/ui/main_window.py`):**
+     * Ergänze `self.action_new = QAction("Neue CSV", self)` mit `QKeySequence.StandardKey.New` (`Strg+N`) ganz oben im Menü `&Datei` (vor *Öffnen…*).
+     * **Schutz vor Datenverlust:** Enthält das aktuell geöffnete Dokument ungespeicherte Änderungen (`self.is_dirty`), frage vorher wie beim Öffnen/Schließen nach (*Speichern / Verwerfen / Abbrechen*). Bei *Abbrechen* bleiben Dokument und Lockfile unverändert.
+     * **Lockfile & Dokumentstatus:** Gibt ein ggf. aktives Lockfile der vorherigen Datei frei (`_doc_lock_manager.release()`), setzt `_current_file = None`, `_doc_open_mode = "normal"`, `_file_fingerprint = None`, `_active_export_template = None`, Fenstertitel auf `Unbenannt.csv — …` und `is_dirty = False` (erst nach dem ersten Edit wird das Dokument als geändert markiert).
+     * **Nahtloses `Strg+S` für neue Dokumente:** Prüfe in `save_current_file()`, dass bei `_current_file is None` automatisch der *„Speichern unter“*-Dialog (`export_file_dialog`) geöffnet wird. Nach erfolgreichem Speichern sind `_current_file`, Dialekt-Vorlage und Lockfile gesetzt, sodass jedes weitere `Strg+S` direkt speichert.
+     * **Zusammenspiel mit `VirtualCsvTableModel` (`table_model.py`):** Stelle sicher, dass ein leeres geladenes Snapshot (`snapshot is not None`, `data_row_count == 0`, `data_col_count == 0`) im beschreibbaren Modus die `10×10` Phantomzellen anzeigt, während der Initialzustand *ohne* Dokument (`snapshot is None`) wie bisher leer bleibt.
+
+* **Akzeptanzkriterien:**
+  1. Unter **Datei → Neue CSV** (`Strg+N`) lässt sich jederzeit ein neues, leeres CSV-Dokument anlegen; bei ungespeicherten Änderungen im vorherigen Dokument erscheint vorher eine Sicherheitsabfrage.
+  2. Das vorherige Lockfile wird sauber freigegeben; der Fenstertitel zeigt `Unbenannt.csv` und der Read-Only-Modus wird auf `"normal"` zurückgesetzt.
+  3. Direkt nach *Datei → Neue CSV* kann der Nutzer unmittelbar in `A1` (oder beliebige Zellen im Phantom-Grid) tippen, Formeln schreiben oder TSV-Daten per `Strg+V` einfügen.
+  4. `Strg+S` auf einem unbenannten neuen Dokument öffnet automatisch *„Speichern unter“*, speichert atomar als valide CSV (nur die tatsächlich materialisierten Spalten/Zeilen) und aktiviert danach direktes Speichern.
+  5. Engine- und `pytest-qt`-Tests (inkl. Dirty-Prompt-Abbruch, Lockfile-Freigabe, Tippen/Paste in leere neue CSV, `Strg+S` → Speichern unter) sowie `pytest` und `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 22 („Datei → Neue CSV“)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 22 — sowie Phase 19 für das Phantom-Grid) sowie `src/csv_editor/engine/csv_engine.py`, `src/csv_editor/ui/main_window.py` und `src/csv_editor/ui/table_model.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 22 („Datei → Neue CSV“):
+
+1. `CsvEngine.new_document` (`src/csv_editor/engine/csv_engine.py`):
+   - Ergänze `new_document(self, columns: list[str] | None = None, initial_rows: int = 0) -> TableSnapshot`, das Undo/Redo, Overlay, Formeln, Filter/Sortierungen, Rezept-Steps und ungenutzte `TempStore`-Dateien sauber zurücksetzt und ein leeres beschreibbares `TableSnapshot` erzeugt.
+
+2. Menü & Dokument-Lifecycle (`src/csv_editor/ui/main_window.py`, `table_model.py`):
+   - Füge `action_new` („Neue CSV“, `Ctrl+N`) ganz oben ins Menü `&Datei` ein.
+   - Prüfe vor dem Anlegen auf ungespeicherte Änderungen (Abfrage Speichern / Verwerfen / Abbrechen), gib ein bestehendes Lockfile frei, setze `_current_file = None`, `_doc_open_mode = "normal"`, `_active_export_template = None` und den Titel auf `Unbenannt.csv`.
+   - Stelle sicher, dass `save_current_file()` (`Ctrl+S`) bei `_current_file is None` automatisch `export_file_dialog()` aufruft und danach direktes Speichern aktiv ist.
+   - Stelle sicher, dass ein leeres geladenes Snapshot (`0×0` Daten) im beschreibbaren Modus die `10×10` Phantomzellen aus Phase 19 zum sofortigen Eintippen / Einfügen anbietet.
+
+3. Schreibe Tests für `new_document`, Dirty-Abfrage, Lockfile-Freigabe, Eingabe & Paste in eine neue CSV sowie `Ctrl+S` -> Speichern unter; führe `pytest` und `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 23 (UX-Upgrade, ~2,5–3 h): LibreOffice-Calc-Auto-Fill-Reihen für Einzelzahlen, Datumsreihen & `Strg`-Kopieren
+
+* **Motivation & Ausgangslage:**
+  * Aktuell kopiert `CsvEngine.auto_fill()` ([csv_engine.py](file:///c:/Users/luiss/Desktop/Antigrav%20Projekte/PolarsGrid/src/csv_editor/engine/csv_engine.py#L1203-L1437)) eine einzelne markierte Zahl beim Herunterziehen (`1` → `1, 1, 1, …`, Excel-Stil) und erkennt lineare Reihen erst ab 2 markierten Zellen (`1, 2` → `3, 4, 5`).
+  * Für **Datumswerte** existiert bisher noch gar keine Serienlogik — sowohl ein einzelnes Datum (`01.01.2026`) als auch zwei Daten (`01.01.2026`, `08.01.2026`) werden beim Ziehen lediglich kopiert bzw. abwechselnd wiederholt.
+  * Nutzer aus LibreOffice Calc erwarten beim Ziehen am Ausfüllkästchen standardmäßig **fortlaufendes Ausfüllen** (`1` → `2, 3, 4`; `01.01.2026` → `02.01.2026, 03.01.2026`) und gezieltes **Kopieren bei gedrückter `Strg`-Taste**.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Erweiterte Serien-Erkennung in `CsvEngine.auto_fill` (`src/csv_editor/engine/csv_engine.py` & `src/csv_editor/engine/dates.py`):**
+     * **Vertrags-Sicherheit:** Bestehende Signatur bleibt 100 % abwärtskompatibel — nur ein optionaler Parameter `copy_only: bool = False` wird am Ende von `auto_fill(...)` ergänzt.
+     * **Bei `copy_only=True` (`Strg` + Ziehen):** Überspringt die Zahlen-/Datums-Serienerkennung und kopiert/wiederholt die Ausgangswerte unverändert (Calc-Formeln verschieben sich weiterhin normal).
+     * **Zahlenreihen (bei `copy_only=False`):**
+       * **1 einzelne Zahl:** Zählt fortlaufend mit Schrittweite `+1` hoch (`1` → `2, 3, 4`; `1.5` → `2.5, 3.5`; beim Ziehen nach oben entsprechend `-1`).
+       * **Schutz führender Nullen in Textspalten:** Strings mit führenden Nullen wie `"00123"` (z. B. PLZ/SKU in einer `pl.String`-Spalte) verlieren beim Auto-Fill niemals ihre führenden Nullen (entweder zifferngleich hochzählen `"00124"`, `"00125"` oder unverändert kopieren — konsistent festlegen und testen).
+       * **2+ Zahlen:** Weiterhin erkannte lineare Schrittweite (`nums[1] - nums[0]`, inkl. Schrittweite `0` bei z. B. `5, 5` → `5, 5, 5`).
+     * **Datumsreihen (bei `copy_only=False`):**
+       * Erkennt gängige Datumsformate inkl. Originalformat-Erhalt (`DD.MM.YYYY`, `YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY` sowie optionale Uhrzeit `HH:MM` / `HH:MM:SS`).
+       * **1 einzelnes Datum:** Zählt fortlaufend `+1 Tag` im exakt selben Zielformat weiter (z. B. `31.12.2025` → `01.01.2026`, `02.01.2026`; `2025-12-31` → `2026-01-01`).
+       * **2+ Daten:** Erkennt konstante Tages-Schrittweiten (z. B. `+7 Tage` Wochenschritt) sowie gleichmäßige Monats-/Jahresschritte (z. B. `01.01.2026`, `01.02.2026` → `01.03.2026`, `01.04.2026`, sauber geklemmt auf Monatsenden wie `31.01. -> 28.02. -> 31.03.`) und formatiert alle erzeugten Zellen im ursprünglichen Format.
+     * **Out-of-Core-Streaming bei > `100_000` Zeilen:** Große Zahlen- oder Datumsreihen über `OVERLAY_PROMOTION_THRESHOLD` hinaus werden in `65.536`-Zeilen-Batches über `TempStore` in eine Sidecar-Spalte gestreamt (kein RAM-Überlauf im `"eco"`-Profil).
+  2. **`Strg`-Modifier beim Fill-Handle in `SpreadsheetTableView` (`src/csv_editor/ui/table_view.py` & `main_window.py`):**
+     * Prüfe beim Loslassen der Maus am Auto-Fill-Kästchen (sowohl im Haupt-Grid als auch in `_FrozenOverlayTableView`), ob `Qt.KeyboardModifier.ControlModifier` (`Strg`) gedrückt ist, und reiche `copy_only=is_ctrl_pressed` an das `auto_fill`-Signal / `CsvEngine.auto_fill` weiter.
+     * Optionaler Statusleisten-Hinweis während des Ziehens (*„Auto-Fill: Reihe fortsetzen (Strg gedrückt halten zum Kopieren)“*).
+  3. **Rezept-Unterstützung (`src/csv_editor/engine/recipe.py`):**
+     * Speichere `copy_only` optional im `auto_fill`-`RecipeStep` (Default `False` für volle Abwärtskompatibilität bestehender `.csvrecipe.json`-Vorlagen) und reiche es in `RecipeRunner` durch.
+
+* **Akzeptanzkriterien:**
+  1. Ziehen einer einzelnen Zahl (`1`) nach unten erzeugt `2, 3, 4, …`; Ziehen mit gedrückter `Strg`-Taste (`copy_only=True`) kopiert `1, 1, 1, …`.
+  2. Ziehen eines einzelnen Datums (`30.12.2025` bzw. `2025-12-30`) nach unten erzeugt fortlaufende Tage über den Jahreswechsel hinweg im exakt selben Format (`31.12.2025`, `01.01.2026`, `02.01.2026`); mit `Strg` wird das Datum kopiert.
+  3. Ziehen von 2 Daten (`01.01.2026`, `08.01.2026` bzw. `01.01.2026`, `01.02.2026`) setzt die erkannte Wochen- bzw. Monatsschrittweite korrekt fort; 2+ Zahlen behalten ihre bisherige lineare Schrittweite.
+  4. Große Auto-Fill-Reihen (`> OVERLAY_PROMOTION_THRESHOLD`) streamen sauber in `65.536`-Zeilen-Batches über `TempStore` mit vollem O(1)-Undo/Redo.
+  5. Engine-, `pytest-qt`- und Rezept-Tests decken alle Fälle ab; `pytest` und `ruff check` laufen grün (`engine/` Qt-frei, `ui/` `pyarrow`-frei).
+
+#### Copy-Paste-Prompt für Phase 23 (LibreOffice-Calc-Auto-Fill-Reihen & `Strg`-Kopieren)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 23) sowie `src/csv_editor/engine/csv_engine.py` (`auto_fill`), `src/csv_editor/engine/dates.py`, `src/csv_editor/engine/recipe.py`, `src/csv_editor/ui/table_view.py` und `src/csv_editor/ui/main_window.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um (ergänze nur den optionalen Parameter `copy_only: bool = False`)! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 23 (LibreOffice-Calc-Auto-Fill-Reihen für Einzelzahlen, Datumsreihen & `Strg`-Kopieren):
+
+1. Serien-Engine in `CsvEngine.auto_fill` (`src/csv_editor/engine/csv_engine.py` & `dates.py`):
+   - Ergänze `copy_only: bool = False` an `CsvEngine.auto_fill(...)`.
+   - Bei `copy_only=False`:
+     - Einzelne Zahl -> `+1` fortlaufend (nach oben `-1`), unter sauberem Umgang mit `Int64`/`Float64` und Strings mit führenden Nullen.
+     - 2+ Zahlen -> lineare Schrittweite wie bisher.
+     - Einzelnes Datum -> `+1 Tag` im exakt erkannten Ausgangsformat (`DD.MM.YYYY`, `YYYY-MM-DD`, `DD/MM/YYYY`, `MM/DD/YYYY`, optional mit Zeitanteil).
+     - 2+ Daten -> konstante Tages- oder Monatsschrittweite im Ausgangsformat.
+   - Bei `copy_only=True`: Konstante/zyklische Kopie statt Serienfortsetzung (Formeln bleiben unverändert relativ verschoben).
+   - Streame Serien oberhalb `OVERLAY_PROMOTION_THRESHOLD` in `65.536`-Zeilen-Batches über `TempStore` in eine Sidecar-Spalte.
+
+2. UI- & Rezept-Integration (`table_view.py`, `main_window.py`, `recipe.py`):
+   - Übergib beim Loslassen des Fill-Handles (`SpreadsheetTableView` + `_FrozenOverlayTableView`) `copy_only=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)` an `auto_fill`.
+   - Persistiere `copy_only` optional im `auto_fill`-`RecipeStep` und unterstütze es in `RecipeRunner`.
+
+3. Schreibe umfassende Tests (Einzelzahl +1, 2 Zahlen Schrittweite, Einzeldatum +1 Tag über Jahreswechsel, 2 Daten Wochen-/Monatsschritt, `copy_only=True` / `Strg`, Undo/Redo, Rezept) und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 24 (UX-Upgrade, ~2,5–3 h): Suchen & Ersetzen – Option „Nur Auswahl“ (wie in LibreOffice Calc) & Symbol-Buttons für Öffnen / Speichern / Speichern unter
+
+* **Motivation & Ausgangslage:**
+  * Aktuell bietet `FindReplaceDialog` (`src/csv_editor/ui/dialogs/find_replace.py`) im Feld *„Bereich“* lediglich *„Alle Spalten“* oder eine einzelne komplette Spalte. Möchte der Nutzer gezielt nur innerhalb eines markierten Zellbereichs (z. B. Zeilen `100–250` in Spalten `B:C` oder per `Strg` gewählte Teilbereiche) suchen oder *„Alle ersetzen“* ausführen, fehlt die aus LibreOffice Calc bekannte Checkbox **„Nur Auswahl“**.
+  * Zudem beanspruchen die ausgeschriebenen Datei-Buttons **„Öffnen…“**, **„Speichern“** und **„Speichern unter“** in `MainWindow` (`src/csv_editor/ui/main_window.py`) noch unnötig horizontale Breite, obwohl sich alle drei — analog zu den in Phase 21 umgestellten Undo-/Redo-Pfeilen — platzsparend und sofort erkennbar als kompakte **Vektor-Symbole** (Ordner, Diskette, Diskette+Badge) mit aussagekräftigen Tooltips darstellen lassen.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Option *„Nur Auswahl“* in `FindReplaceDialog` (`src/csv_editor/ui/dialogs/find_replace.py`):**
+     * Ergänze im Optionsbereich die Checkbox `self.selection_only_check = QCheckBox("Nur Auswahl", self)`.
+     * **LibreOffice-Calc-Automatik:** Beim Öffnen von `Strg+F` / `Strg+H` erkennt `MainWindow`, ob im Grid mehr als eine echte Datenzelle markiert ist; falls ja, wird *„Nur Auswahl“* automatisch voraktiviert (bei Einzelzell-Fokus bleibt sie standardmäßig aus, kann aber manuell umgeschaltet werden).
+     * **Klare Bereichs-Anzeige:** Solange *„Nur Auswahl“* angehakt ist, wird die Spalten-Auswahl `self.scope_combo` deaktiviert (`setEnabled(False)`), sodass eindeutig sichtbar ist, dass die aktuelle Grid-Selektion den Such-/Ersetzbereich bestimmt.
+     * Übergib `selection_only: bool` sauber an `MainWindow` (abwärtskompatibel über `is_selection_only()` bzw. erweitertes Signal).
+  2. **Auswahl-begrenzte Suche & Ersetzung in der Engine (`src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/operations.py`):**
+     * **Vertrags-Sicherheit:** Bestehende Signaturen von `CsvEngine.find_next(...)` und `CsvEngine.replace_all(...)` bleiben 100 % abwärtskompatibel; ergänze lediglich einen optionalen Parameter (z. B. `selection_blocks: list[tuple[slice, list[str]]] | None = None`, Default `None`), der auch disjunkte `Strg`-Mehrfachauswahlen (`[(slice(0, 5), [col_a]), (slice(10, 15), [col_c])]`) exakt abbildet, ohne Kreuzprodukte mit unmarkierten Zellen zu verändern.
+     * **`find_next_op` mit `selection_blocks`:**
+       * Sucht in Lesereihenfolge (Zeile für Zeile, Spalte für Spalte) ausschließlich innerhalb der markierten `(visual_row, col_id)`-Zellen (inkl. Wrap-Around am Ende der Auswahl) — respektiert aktive Filter/Sortierungen, `EditOverlay`, eingefügte Zeilen (`INSERTED_ROW_BIT`), Regex und Groß-/Kleinschreibung.
+       * Arbeitet batchweise (`BATCH_SIZE = 65_536`) mit Projektions-Pushdown über `TempStore` und kooperativem `CancelToken`.
+     * **`replace_all_op` mit `selection_blocks`:**
+       * Ersetzt Treffer ausschließlich in den markierten Zellen und gibt die exakte Trefferanzahl sowie ein neues `TableSnapshot` (inkl. O(1)-Undo/Redo) zurück.
+       * **Dual-Target-Performance & RAM-Schutz:**
+         * Kleinere Auswahlen (`<= OVERLAY_PROMOTION_THRESHOLD` markierte Zellen): schnelle In-Memory-Aktualisierung im `EditOverlay` (0 Bytes Disk-I/O) und gezielte Bereinigung nur der tatsächlich überschriebenen `(col_id, pid)`-Einträge in `self._formulas`.
+         * Große Auswahlen (`> OVERLAY_PROMOTION_THRESHOLD`, z. B. ganze markierte Spalte oder Millionen Zeilen): Streaming in `65.536`-Zeilen-Batches über `TempStore` in eine neue Sidecar-IPC-Spalte mit Zeilen-Maske, sodass alle unmarkierten Zeilen unverändert bleiben und das `< 750 MB` RSS-Limit im `"eco"`-Profil strikt eingehalten wird.
+       * **Rezept-Hinweis:** Da bereichsbezogene Zell-Auswahlen zeilenpositionsabhängig sind, nur globale Spalten-Ersetzungen wie bisher als `RecipeStep("find_replace")` aufzeichnen (oder explizit dokumentieren).
+  3. **Grid-Integration & Auswahl-Erhalt (`src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/table_view.py`):**
+     * Hilfsmethode in `SpreadsheetTableView` (z. B. `get_selection_blocks() -> list[tuple[slice, list[str]]]`), die alle aktuell selektierten `QItemSelectionRange`-Blöcke sauber auf echte Datenzeilen/-spalten (`data_row_count` / `data_col_count`, ohne Phantomzellen aus Phase 19) zuschneidet.
+     * **Auswahl bleibt beim *Weitersuchen* erhalten (wie in LibreOffice Calc):** Springt *Weitersuchen* im Modus *„Nur Auswahl“* zur nächsten Fundstelle, wird der Fokus-Cursor (`QItemSelectionModel.setCurrentIndex(target, QItemSelectionModel.SelectionFlag.NoUpdate)`) auf die Fundstelle gesetzt und hingescrollt, **ohne** die bestehende Bereichsmarkierung zu löschen — so funktionieren wiederholtes *Weitersuchen* und anschließendes *Alle ersetzen* auf exakt derselben Auswahl.
+     * Ist *„Nur Auswahl“* aktiv, aber keine echte Datenzelle markiert, erscheint eine klare Statusmeldung im Dialog (*„Keine gültigen Zellen ausgewählt.“*). Im Read-Only-Modus bleibt *„Alle ersetzen“* gesperrt.
+  4. **Kompakte Symbol-Buttons für *„Öffnen“*, *„Speichern“* & *„Speichern unter“* in der Toolbar (`src/csv_editor/ui/main_window.py`):**
+     * Ersetze die ausgeschriebenen Toolbar-Text-Buttons `action_open` (*„Öffnen…“*), `action_save` (*„Speichern“*) und `action_export` (*„Speichern unter“*) — analog zum Undo-/Redo-Muster aus Phase 21 — durch klare, HiDPI-scharfe **Vektor-Icons** (`QPainter`-**Ordnersymbol** für *Öffnen*, Diskettensymbol für *Speichern*, Diskettensymbol mit Stift-/Plus-/Pfeil-Badge für *Speichern unter*, jeweils inkl. Normal- & Disabled-Zustand passend zur App-Palette).
+     * Setze für die drei zugehörigen `QToolButton`s in `main_toolbar` `Qt.ToolButtonStyle.ToolButtonIconOnly`, sodass in der Toolbar platzsparend nur die Symbole erscheinen, während im Menü **&Datei** die vollen Beschriftungen **„Öffnen...“** (`action_open.text()`), **„Speichern“** (`action_save.text()`) und **„Speichern unter“** (`action_export.text()`) erhalten bleiben.
+     * Hinterlege klare Tooltips: `"Öffnen (Strg+O)"` für `action_open`, `"Speichern (Strg+S)"` für `action_save` und `"Speichern unter / Exportieren (Strg+Umschalt+S)"` für `action_export`.
+
+* **Akzeptanzkriterien:**
+  1. `FindReplaceDialog` besitzt die Option **„Nur Auswahl“**, die bei einer Mehrfachzell-Markierung beim Öffnen automatisch vorausgewählt wird und `scope_combo` währenddessen deaktiviert.
+  2. *Weitersuchen* mit aktivem *„Nur Auswahl“* findet ausschließlich Treffer innerhalb der markierten Zellen (inkl. Wrap-Around und disjunkter `Strg`-Auswahlblöcke) und behält die bestehende Markierung beim Springen von Treffer zu Treffer bei.
+  3. *Alle ersetzen* mit aktivem *„Nur Auswahl“* ersetzt ausschließlich Treffer in den markierten Zellen (inkl. Regex, Case-Sensitivity, aktiven Filtern/Sortierungen, `EditOverlay` und O(1)-Undo/Redo); unmarkierte Zeilen/Spalten bleiben vollständig unverändert.
+  4. Große Auswahlen (`> OVERLAY_PROMOTION_THRESHOLD`) laufen asynchron in `65.536`-Zeilen-Batches über `TempStore` ohne UI-Freeze und innerhalb des RAM-Limits; `engine/` bleibt `PySide6`-frei und `ui/` bleibt `pyarrow`-frei.
+  5. **„Öffnen“** (`action_open`, Ordnersymbol), **„Speichern“** (`action_save`) und **„Speichern unter“** (`action_export`) erscheinen in der Toolbar als kompakte Symbol-Buttons (`ToolButtonIconOnly`, nicht-leeres Icon, klare Tooltips mit Shortcuts) ohne Überlauf, während im Menü *Datei* weiterhin ihre vollen Namen stehen.
+  6. Engine- und `pytest-qt`-Tests (Einzelblock, disjunkte Mehrfachauswahl, Wrap-Around, Erhalt der Auswahl beim Weitersuchen, Gefilterte Sicht + Undo/Redo, Phantomzellen-Ausschluss, Auto-Aktivierung bei Mehrfachauswahl sowie Toolbar-Symbol-Buttons für Öffnen / Speichern / Speichern unter) und `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 24 (Suchen & Ersetzen „Nur Auswahl“ & Datei-Symbole)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 24) sowie `src/csv_editor/ui/dialogs/find_replace.py`, `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/table_view.py`, `src/csv_editor/engine/csv_engine.py` (`find_next`, `replace_all`) und `src/csv_editor/engine/operations.py` (`find_next_op`, `replace_all_op`).
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um (ergänze nur optionale Parameter mit Default-Wert)! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 24 (Suchen & Ersetzen – Option „Nur Auswahl“ & Öffnen-/Speichern-Symbole in der Toolbar):
+
+1. `FindReplaceDialog` (`src/csv_editor/ui/dialogs/find_replace.py`):
+   - Ergänze die Checkbox `selection_only_check` („Nur Auswahl“).
+   - Deaktiviere `scope_combo`, solange „Nur Auswahl“ aktiv ist, und unterstütze das automatische Voraktivieren beim Öffnen, wenn mehr als eine echte Datenzelle markiert ist.
+
+2. Engine (`src/csv_editor/engine/csv_engine.py`, `src/csv_editor/engine/operations.py`):
+   - Erweitere `find_next` / `find_next_op` und `replace_all` / `replace_all_op` abwärtskompatibel um `selection_blocks: list[tuple[slice, list[str]]] | None = None`.
+   - Begrenze Suche (inkl. Wrap-Around) und Ersetzung exakt auf die markierten `(visual_row, col_id)`-Zellen unter Berücksichtigung von Filtern, Sortierung, `EditOverlay` und `INSERTED_ROW_BIT`.
+   - Nutze für kleine Auswahlen das `EditOverlay` (inkl. gezielter Formel-Bereinigung) und für große Auswahlen (`> OVERLAY_PROMOTION_THRESHOLD`) 65.536-Zeilen-Batch-Streaming über `TempStore` in Sidecar-IPC-Dateien mit Zeilenmaske und vollem O(1)-Undo/Redo.
+
+3. `SpreadsheetTableView` & `MainWindow` (`table_view.py`, `main_window.py`):
+   - Ergänze `get_selection_blocks()` (schneidet Phantomzellen aus Phase 19 sauber ab).
+   - Setze beim Weitersuchen im Modus „Nur Auswahl“ nur den Current-Index (`QItemSelectionModel.SelectionFlag.NoUpdate`) + `scrollTo`, damit die bestehende Auswahl erhalten bleibt.
+   - Deaktiviere/schütze „Alle ersetzen“ im Read-Only-Modus und melde verständlich, falls keine echten Zellen ausgewählt sind.
+   - Ersetze in `main_toolbar` die Text-Buttons für `action_open` („Öffnen...“, Ordnersymbol), `action_save` („Speichern“, Diskettensymbol) und `action_export` („Speichern unter“, Diskette+Badge) durch kompakte HiDPI-Vektor-Symbole (`ToolButtonIconOnly`, Normal-/Disabled-Zustand, Tooltips `"Öffnen (Strg+O)"`, `"Speichern (Strg+S)"` bzw. `"Speichern unter / Exportieren (Strg+Umschalt+S)"`), während im Menü `&Datei` die vollen Beschriftungen erhalten bleiben.
+
+4. Schreibe umfassende Engine- und `pytest-qt`-Tests für alle Akzeptanzkriterien (inkl. disjunkter Mehrfachauswahl, Wrap-Around, Auswahl-Erhalt, Filter/Sortierung, Undo/Redo, Phantomzellen-Guard sowie Symbol-Buttons für Öffnen / Speichern / Speichern unter) und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 25 (UX-Upgrade, ~2 h): Option „Leerzeichen trimmen“ (Trim Whitespaces) beim CSV-Import & bei „Text in Spalten“
+
+* **Motivation & Ausgangslage:**
+  * Viele praxisreale CSV-Exporte (z. B. aus ERP-Systemen oder Fixed-Width-ähnlichen Exports wie `1001 ;  Max Mustermann  ;  Berlin `) sowie Trennungen mit *„Text in Spalten“* (z. B. `"Äpfel, Birnen, Kirschen"` getrennt am Komma `,`) enthalten störende führende oder nachgestellte Leerzeichen.
+  * Nutzer sollen per einfacher Checkbox **„Leerzeichen trimmen“** (standardmäßig **deaktiviert**, damit bestehende Importe/Splits bitgenau unverändert bleiben) sowohl direkt beim Einlesen im Import-Assistenten als auch beim Aufteilen in *„Text in Spalten“* führende und nachgestellte Whitespaces automatisch entfernen können.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **CSV-Import: `trim_whitespace: bool = False` (`types.py`, `sniffer.py`, `importer.py`, `import_wizard.py`, `recipe.py`):**
+     * **Vertrags-Sicherheit (`src/csv_editor/engine/types.py`):** Ergänze in `CsvImportConfig` das optionale Default-Feld `trim_whitespace: bool = False`.
+     * **`ImportWizardDialog` (`src/csv_editor/ui/dialogs/import_wizard.py`):**
+       * Ergänze die Checkbox `self.trim_whitespace_check = QCheckBox("Leerzeichen trimmen", self)` mit Default **`False`** (nicht angehakt) und sprechendem Tooltip (*„Entfernt führende und nachgestellte Leerzeichen in allen Zellen beim Import“*).
+       * Jede Änderung löst sofort `_refresh_preview()` aus; `get_config()` übernimmt `trim_whitespace=self.trim_whitespace_check.isChecked()`.
+     * **`sniffer.py` & `importer.py` (Gang 1 & Gang 2, 65k-Batches):**
+       * In `sniff_csv()`: Bei `cfg.trim_whitespace=True` werden die Vorschau-Header und -Zellen getrimmt, sodass die Import-Vorschau 1:1 dem Import-Ergebnis entspricht.
+       * In `import_csv_to_ipc()` (Gang 1 Polars-Batch-Pfad via `.str.strip_chars()` und Gang 2 Python-CSV-Batch-Pfad via `.strip()`): Entfernt bei `cfg.trim_whitespace=True` führende und nachgestellte Whitespaces vor der Typ-Inferenz bzw. Spaltentyp-Konvertierung (so wird z. B. `"  00123  "` bei `Text` zu `"00123"` und `"  42  "` bei `Standard`/`Zahl` sauber zu `42`). Bei `trim_whitespace=False` bleibt das Verhalten 100 % unverändert.
+     * **`recipe.py`:** Persistiere `trim_whitespace` optional in `Recipe.import_config` (Default `False`).
+  2. **„Text in Spalten“: `trim_whitespace: bool = False` (`text_to_cols.py`, `csv_engine.py`, `operations.py`, `main_window.py`, `recipe.py`):**
+     * **`TextToColumnsDialog` (`src/csv_editor/ui/dialogs/text_to_cols.py`):**
+       * Ergänze die Checkbox `self.trim_whitespace_check = QCheckBox("Leerzeichen trimmen", self)` mit Default **`False`** (nicht angehakt) im Formular.
+       * Bei Umschalten aktualisiert sich die 20-Zeilen-Live-Vorschau sofort (z. B. `"A, B, C"` am `,` getrennt → `"A"`, `"B"`, `"C"` statt `"A"`, `" B"`, `" C"`).
+       * Halte `get_params()` abwärtskompatibel bzw. biete zusätzlich `trim_whitespace() -> bool` (oder sauber synchronisiert mit `MainWindow.open_text_to_columns_dialog`).
+     * **Engine (`csv_engine.py`, `operations.py`):**
+       * Ergänze in `CsvEngine.split_text_to_columns(...)` und `split_text_to_columns_op(...)` den optionalen Parameter `trim_whitespace: bool = False` am Ende der Signatur (100 % abwärtskompatibel!).
+       * Wendet bei `trim_whitespace=True` innerhalb des `65.536`-Zeilen-Batch-Streams `.str.strip_chars()` (bzw. `.strip()` für Overlay-/eingefügte Zeilen) auf alle neu erzeugten Spalten an — inkl. O(1)-Undo/Redo über `TempStore`.
+     * **`recipe.py`:** Speichere `trim_whitespace` optional im `split_text_to_columns`-`RecipeStep` (Default `False`) und unterstütze es in `RecipeRunner` sowie `format_recipe_as_prompt`.
+
+* **Akzeptanzkriterien:**
+  1. Im `ImportWizardDialog` und in `TextToColumnsDialog` existiert jeweils die Checkbox **„Leerzeichen trimmen“**, die standardmäßig **deaktiviert** (`False`) ist und die jeweilige Live-Vorschau unmittelbar aktualisiert.
+  2. Beim CSV-Import mit `trim_whitespace=True` werden führende/nachgestellte Whitespaces in Gang 1 **und** Gang 2 identisch entfernt (inkl. Erhalt führender Nullen bei `Text`-Spalten); mit `trim_whitespace=False` bleiben Leerzeichen exakt erhalten.
+  3. Bei *„Text in Spalten“* mit `trim_whitespace=True` werden alle erzeugten Zielspalten in `65.536`-Zeilen-Batches über `TempStore` getrimmt (inkl. `EditOverlay`, eingefügten Zeilen, O(1)-Undo/Redo und Rezept-Ausführung); mit `trim_whitespace=False` bleibt das bisherige Verhalten unverändert.
+  4. Bestehende Signaturen in `types.py` und `csv_engine.py` bleiben 100 % abwärtskompatibel (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei).
+  5. Engine-, Rezept- und `pytest-qt`-Tests decken Import (Gang 1 & 2, Vorschau, Text/Zahl), Text-in-Spalten (Vorschau, Ausführung, Undo, Rezept) und Default-Aus-Zustand vollständig ab; `pytest` und `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 25 (Trim Whitespaces beim Import & Text in Spalten)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 25) sowie `src/csv_editor/engine/types.py`, `src/csv_editor/engine/sniffer.py`, `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/operations.py` (`split_text_to_columns_op`), `src/csv_editor/engine/csv_engine.py` (`split_text_to_columns`), `src/csv_editor/engine/recipe.py`, `src/csv_editor/ui/dialogs/import_wizard.py`, `src/csv_editor/ui/dialogs/text_to_cols.py` und `src/csv_editor/ui/main_window.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um (ergänze nur optionale Felder/Parameter mit Default `False`)! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 25 (Option „Leerzeichen trimmen“ beim CSV-Import & bei „Text in Spalten“):
+
+1. CSV-Import (`types.py`, `sniffer.py`, `importer.py`, `import_wizard.py`, `recipe.py`):
+   - Ergänze `trim_whitespace: bool = False` in `CsvImportConfig`.
+   - Ergänze in `ImportWizardDialog` die Checkbox „Leerzeichen trimmen“ (standardmäßig deaktiviert) mit sofortiger Aktualisierung der Vorschau und Übernahme in `get_config()`.
+   - Implementiere das Trimmen identisch für Vorschau (`sniffer.py`), Gang 1 und Gang 2 (`importer.py`, 65k-Batches) inkl. Erhalt führender Nullen in Textspalten und optionaler Rezept-Persistenz.
+
+2. Text in Spalten (`text_to_cols.py`, `operations.py`, `csv_engine.py`, `main_window.py`, `recipe.py`):
+   - Ergänze in `TextToColumnsDialog` die Checkbox „Leerzeichen trimmen“ (standardmäßig deaktiviert) mit sofortiger Live-Vorschau-Aktualisierung.
+   - Erweitere `CsvEngine.split_text_to_columns` und `split_text_to_columns_op` abwärtskompatibel um `trim_whitespace: bool = False` (65k-Batch-Streaming über `TempStore`, inkl. Overlay & Undo/Redo) und leite den Wert aus `MainWindow` sowie `RecipeRunner` durch.
+
+3. Schreibe umfassende Engine-, Rezept- und `pytest-qt`-Tests (Default `False`, Gang 1 & Gang 2 Parität, Live-Vorschau, Text-in-Spalten mit/ohne Trimmen, Undo/Redo) und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase TBD (Internationalisierung / i18n, ~1–2 Tage): Mehrsprachigkeit (DE / EN & erweiterbare JSON-Sprachdateien, Sprachwechsel mit Neustart)
+
+* **Motivation & Ausgangslage:**
+  * Aktuell sind sämtliche UI-Texte (Menüs, Werkzeugleiste, Kontextmenüs, 11 Dialoge, Statusleiste) sowie Engine-Meldungen (Fortschrittstexte, Fehlermeldungen, Undo-Beschreibungen, Rezept-Labels, Dropdown-Optionen) direkt als deutsche Strings im Code hinterlegt.
+  * Damit PolarsGrid international einsetzbar wird (zuerst **Deutsch + Englisch**, später beliebig viele weitere Sprachen mit minimalem Aufwand), sollen alle sichtbaren Texte zentral über ein schlankes, Qt-freies Übersetzungssystem bezogen werden.
+  * **Bewusste Architektur-Entscheidung (Neustart bei Sprachwechsel):** Eine Änderung der Sprache **erzwingt einen sauberen Neustart der Anwendung** (kein komplexes Live-`retranslate_ui()` über alle offenen Widgets/Menüs nötig). Das hält die UI-Schicht schlank und fehlerfrei.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Qt-freies i18n-Modul (`src/csv_editor/i18n.py` + `src/csv_editor/locales/*.json`):**
+     * Strikte Einhaltung der `AGENTS.md`-Regel: **kein `PySide6`-Import** in `i18n.py` oder unter `src/csv_editor/engine/`, sodass sowohl die Desktop-GUI als auch die Headless-CLI (`csv-editor run`) dieselben Sprachdateien nutzen.
+     * Zentrale API:
+       * `t(key: str, **kwargs: Any) -> str` (mit sicherem Fallback-Kette: aktive Sprache → `"de"` → `key` selbst, niemals Absturz bei fehlendem Key).
+       * `set_language(lang_code: str) -> None`, `get_language() -> str`, `available_languages() -> list[tuple[str, str]]`.
+     * Sprachdateien als leicht wartbare JSON-Dateien (`src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`), sodass jede weitere Sprache (z. B. `fr.json`, `es.json`) ohne Code-Änderungen ergänzt werden kann.
+     * `pyproject.toml` / PyInstaller-Konfiguration stellt sicher, dass `locales/*.json` im Wheel und im Bundle mitverpackt werden.
+  2. **Extraktion aller UI- & Engine-Strings:**
+     * **UI (`src/csv_editor/ui/`):** Menüs, Toolbar-Labels/Tooltips, Statusleiste, Spalten-/Zeilen-Kontextmenüs sowie alle Dialoge (`import_wizard.py`, `export_dialog.py`, `autofilter.py`, `sort_dialog.py`, `find_replace.py`, `mass_ops.py`, `text_to_cols.py`, `python_calc.py`, `mojibake_repair.py`, `date_format_dialog.py`, `column_type_dialog.py`, `recipe_panel.py`).
+     * **Engine (`src/csv_editor/engine/`):** Fortschrittsmeldungen, Fehlermeldungen, Undo-Beschreibungen, Rezept-Labels sowie dynamische Option-Labels (z. B. `IMPORT_COLUMN_TYPE_OPTIONS`, `COLUMN_TARGET_TYPE_OPTIONS`, `SOURCE_MODE_OPTIONS`).
+     * **Qt-Standarddialoge:** Beim App-Start in `main.py` zusätzlich den passenden `QTranslator` (`qtbase_<lang>`) laden, damit System-Buttons (`OK`, `Abbrechen`, `Datei öffnen`) konsistent übersetzt erscheinen.
+  3. **Sprachauswahl & erzwungener Neustart (`src/csv_editor/ui/main_window.py`, `src/csv_editor/main.py`):**
+     * Menüpunkt **Ansicht / Einstellungen → Sprache** (exklusive `QActionGroup` mit z. B. `Deutsch`, `English`), persistent gespeichert über `QSettings("CsvEditor", "CsvEditor")` unter `"ui_language"` (Default `"de"`).
+     * **Erzwungener Neustart bei Sprachwechsel:**
+       * Wählt der Nutzer eine andere Sprache, wird ein klarer Dialog angezeigt (*„Sprachänderung erfordert einen Neustart – jetzt neu starten?“* mit **„Jetzt neu starten“** und **„Abbrechen“**).
+       * Bei *Abbrechen* bleibt die bisherige Sprache unverändert (kein inkonsistenter Mischzustand).
+       * Bei *„Jetzt neu starten“* wird zunächst der normale `is_dirty`-Schutz für ungespeicherte Änderungen geprüft (*Speichern / Verwerfen / Abbrechen*), die neue Sprache in `QSettings` persistiert, das aktuelle Lockfile sowie `CsvEngine` sauber geschlossen und die Anwendung per `QProcess.startDetached(...)` (bzw. Exit-Code/Relaunch-Helper) frisch in der neuen Sprache gestartet.
+  4. **Fachliche Lokalisierung & Test-Kompatibilität:**
+     * Calc-Formeln (`formulas.py`) und Datumsformate (`dates.py`) unterstützen bereits DE + EN; bei weiteren Sprachen lassen sich Funktions-Aliase und Monatsnamen direkt ergänzen.
+     * Standard-Sprache in automatisierten Tests bleibt `"de"`, damit bestehende Tests stabil bleiben; neue i18n-Tests prüfen Sprachumschaltung (`de` ↔ `en`), Key-Vollständigkeit zwischen allen `locales/*.json`-Dateien, Platzhalter-Konsistenz (`{...}`) und das Neustart-Verhalten.
+
+* **Akzeptanzkriterien:**
+  1. Keine bestehenden öffentlichen Klassen-, Feld- oder Methodensignaturen in `types.py` oder `csv_engine.py` werden umbenannt; `engine/` und `i18n.py` bleiben 100 % `PySide6`-frei, `ui/` bleibt `pyarrow`-frei.
+  2. Alle Schlüssel in `locales/de.json` und `locales/en.json` sind 1:1 deckungsgleich (inkl. identischer Format-Platzhalter), automatisiert durch einen Unit-Test geprüft.
+  3. Beim Start mit gespeicherter Sprache `"en"` erscheinen Hauptfenster, Menüs, Toolbar, Dialoge, Statusleiste und Engine-Meldungen durchgängig auf Englisch (inkl. Qt-Standarddialogen).
+  4. Das Ändern der Sprache im Menü erzwingt einen sauberen Neustart (mit Schutz ungespeicherter Änderungen und Lockfile-Freigabe; bei Abbruch bleibt die alte Sprache aktiv).
+  5. Alle bestehenden und neuen `pytest`-Tests sowie `ruff check` laufen vollständig grün.
+
+#### Copy-Paste-Prompt für Phase TBD (Internationalisierung / i18n)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase TBD: „Internationalisierung / i18n“) sowie `src/csv_editor/main.py`, `src/csv_editor/ui/main_window.py` und `pyproject.toml`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/i18n.py` und `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase TBD (Mehrsprachigkeit DE / EN mit erzwungenem Neustart beim Sprachwechsel):
+
+1. Qt-freie i18n-Infrastruktur (`src/csv_editor/i18n.py`, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`):
+   - Implementiere `t(key: str, **kwargs) -> str`, `set_language(lang: str)`, `get_language() -> str` und `available_languages()` mit sicherem Fallback auf `"de"` bzw. `key`.
+   - Stelle in `pyproject.toml` sicher, dass `locales/*.json` als Paketdaten enthalten sind.
+
+2. Extrahiere alle sichtbaren deutschen Strings aus `src/csv_editor/ui/` und benutzerrelevanten Meldungen in `src/csv_editor/engine/` in `de.json` und übersetze sie vollständig nach `en.json`.
+   - Lade beim GUI-Start in `src/csv_editor/main.py` zuerst die gespeicherte Sprache aus `QSettings("CsvEditor", "CsvEditor")` (`"ui_language"`, Default `"de"`), setze sie via `set_language(...)` und lade zusätzlich `qtbase_<lang>` per `QTranslator`.
+
+3. Sprachwechsel mit erzwungenem Neustart (`src/csv_editor/ui/main_window.py`):
+   - Ergänze das Untermenü „Sprache / Language“ unter Einstellungen/Ansicht.
+   - Bei Auswahl einer neuen Sprache: zeige Bestätigungsdialog („Neustart erforderlich“ -> „Jetzt neu starten“ / „Abbrechen“). Bei Abbruch alte Sprache belassen; bei Bestätigung ggf. ungespeicherte Änderungen abfragen, neue Sprache in `QSettings` speichern, Lockfile & Engine sauber schließen und Anwendung sauber neu starten.
+
+4. Schreibe Tests (`tests/test_i18n.py`) für Key-/Platzhalter-Parität zwischen `de.json` und `en.json`, `t()`-Fallback, englisches Rendering von `MainWindow` & Dialogen sowie den Neustart-/Abbruch-Workflow (gemockter Relaunch); führe `pytest` und `ruff check` aus, bis alles grün ist.
+```

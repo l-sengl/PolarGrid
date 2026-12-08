@@ -317,7 +317,9 @@ def test_phase4_dialogs_and_mainwindow_statusbar_stats(
         # Click "Alle Filter zurücksetzen" button -> restores all 7 rows asynchronously
         win.reset_filters_button.click()
         qtbot.waitUntil(
-            lambda: win.table_model.rowCount() == 7 and not win.reset_filters_button.isVisible(),
+            lambda: (
+                win.table_model.data_row_count == 7 and not win.reset_filters_button.isVisible()
+            ),
             timeout=3000,
         )
 

@@ -38,6 +38,7 @@ from csv_editor.engine.sniffer import iter_csv_rows_explicit_eol
 from csv_editor.engine.temp_store import ManagedIpcWriter, TempStore
 from csv_editor.engine.types import (
     BATCH_SIZE,
+    OVERLAY_PROMOTION_THRESHOLD,
     CancelToken,
     ColumnRef,
     CsvImportConfig,
@@ -255,6 +256,7 @@ def _widen_existing_ipc_file(
     new_schema: pa.Schema,
     temp_store: TempStore,
     cancel: CancelToken | None,
+    text_overrides: dict[int, dict[int, str]] | None = None,
 ) -> tuple[Path, ManagedIpcWriter]:
     """Stream-rewrite previously written batches to a widened schema via TempStore."""
     new_path = temp_store.next_path("base")
@@ -262,6 +264,7 @@ def _widen_existing_ipc_file(
 
     try:
         reader = temp_store.open_reader(old_path)
+        row_offset = 0
         for batch_idx in range(reader.num_record_batches):
             if cancel is not None:
                 cancel.raise_if_cancelled()
@@ -271,8 +274,21 @@ def _widen_existing_ipc_file(
                 arr = batch.column(col_idx)
                 if arr.type != field.type:
                     arr = pc.cast(arr, field.type)
+                if text_overrides and col_idx in text_overrides and pa.types.is_string(field.type):
+                    col_ov = text_overrides[col_idx]
+                    if col_ov:
+                        vals = arr.to_pylist()
+                        changed = False
+                        for off in range(len(vals)):
+                            ov = col_ov.get(row_offset + off)
+                            if ov is not None:
+                                vals[off] = ov
+                                changed = True
+                        if changed:
+                            arr = pa.array(vals, type=pa.string())
                 cast_arrays.append(arr)
             writer.write_batch(pa.RecordBatch.from_arrays(cast_arrays, schema=new_schema))
+            row_offset += batch.num_rows
     except BaseException:
         writer.abort()
         raise
@@ -330,10 +346,6 @@ def _can_use_polars_fast_import(
         return False
     if len(cfg.delimiter) != 1 or (cfg.quote_char is not None and len(cfg.quote_char) != 1):
         return False
-    # If per-column type overrides are set with auto-inference, use Gang-2 to preserve
-    # leading zeros in forced-"text" columns without Polars schema inference dropping them.
-    if not cfg.all_as_text and any(t != "auto" for t in cfg.column_types.values()):
-        return False
     effective_min_ram = (
         _FAST_IMPORT_MIN_FREE_RAM if min_free_ram_bytes is None else min_free_ram_bytes
     )
@@ -371,13 +383,41 @@ def _try_polars_fast_import(
     cancel: CancelToken | None,
     progress: ProgressCallback,
     batch_size: int,
+    unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
 ) -> TableSnapshot | None:
     """Gang-1 Multi-Core Polars batched import; returns None on PolarsError for Gang-2 fallback."""
     if cancel is not None:
         cancel.raise_if_cancelled()
 
     progress(2, f"Turbo-Import (Polars Multi-Core): {file_path.name}...")
+    schema_overrides: dict[str, pl.DataType] | None = None
+    has_non_auto_overrides = any(t != "auto" for t in cfg.column_types.values())
     try:
+        if not cfg.all_as_text and has_non_auto_overrides:
+            # Read header schema only so overridden columns (text / date_* / number / integer /
+            # float) are forced to raw pl.String during scanning — preserving leading zeros in
+            # forced-"text" columns and raw locale strings for date/number parsers while "auto"
+            # columns still use full Polars type inference.
+            probe_lf = pl.scan_csv(
+                file_path,
+                separator=cfg.delimiter,
+                quote_char=cfg.quote_char,
+                has_header=cfg.has_header,
+                skip_rows=cfg.skip_rows,
+                encoding="utf8",
+                infer_schema_length=0,
+                truncate_ragged_lines=False,
+                ignore_errors=False,
+                try_parse_dates=False,
+            )
+            probe_names = list(probe_lf.collect_schema().keys())
+            schema_overrides = {
+                orig_name: pl.String
+                for idx, orig_name in enumerate(probe_names)
+                if cfg.column_types.get(idx, "auto") != "auto"
+            }
+
         lf = pl.scan_csv(
             file_path,
             separator=cfg.delimiter,
@@ -386,6 +426,7 @@ def _try_polars_fast_import(
             skip_rows=cfg.skip_rows,
             encoding="utf8",
             infer_schema_length=0 if cfg.all_as_text else 65_536,
+            schema_overrides=schema_overrides,
             truncate_ragged_lines=False,
             ignore_errors=False,
             try_parse_dates=False,
@@ -434,6 +475,9 @@ def _try_polars_fast_import(
     cast_exprs: list[pl.Expr] = []
     col_types: list[pa.DataType] = []
     auto_number_indices: set[int] = set()
+    numeric_override_indices: set[int] = set()
+    widened_to_text_cols: set[int] = set()
+    col_unparsable: dict[int, dict[int, str]] = {}
 
     for idx, (orig_name, dt) in enumerate(pl_schema.items()):
         p_name = f"c{idx}"
@@ -460,14 +504,26 @@ def _try_polars_fast_import(
             col_types.append(pa.string())
         elif col_override == "integer":
             cast_exprs.append(build_parse_int_expr(pl.col(orig_name)).alias(p_name))
+            cast_exprs.append(
+                pl.col(orig_name).cast(pl.String, strict=False).alias(f"__raw_{idx}")
+            )
             col_types.append(pa.int64())
+            numeric_override_indices.add(idx)
         elif col_override == "float":
             cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
+            cast_exprs.append(
+                pl.col(orig_name).cast(pl.String, strict=False).alias(f"__raw_{idx}")
+            )
             col_types.append(pa.float64())
+            numeric_override_indices.add(idx)
         elif col_override == "number":
             cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
+            cast_exprs.append(
+                pl.col(orig_name).cast(pl.String, strict=False).alias(f"__raw_{idx}")
+            )
             col_types.append(pa.int64())
             auto_number_indices.add(idx)
+            numeric_override_indices.add(idx)
         elif col_override == "text" or cfg.all_as_text:
             cast_exprs.append(pl.col(orig_name).cast(pl.String, strict=False).alias(p_name))
             col_types.append(pa.string())
@@ -493,8 +549,37 @@ def _try_polars_fast_import(
 
     def _write_df_chunk(chunk_df: pl.DataFrame) -> None:
         nonlocal total_rows, ipc_path, writer, schema
+        chunk_start = total_rows
+        widen_needed = False
+        widen_text_overrides: dict[int, dict[int, str]] = {}
+
+        # 1. Detect unparsable non-empty text cells in numeric-overridden columns
+        for c_idx in numeric_override_indices:
+            if c_idx in widened_to_text_cols:
+                continue
+            raw_s = chunk_df[f"__raw_{c_idx}"]
+            parsed_s = chunk_df[physical_names[c_idx]]
+            bad_mask = (
+                raw_s.is_not_null()
+                & (raw_s.str.strip_chars().str.len_chars() > 0)
+                & parsed_s.is_null()
+            )
+            bad_cnt = int(bad_mask.sum())
+            if bad_cnt > 0:
+                col_map = col_unparsable.setdefault(c_idx, {})
+                bad_indices = bad_mask.arg_true().to_list()
+                bad_raw_vals = raw_s.filter(bad_mask).to_list()
+                for off, raw_v in zip(bad_indices, bad_raw_vals, strict=True):
+                    col_map[chunk_start + int(off)] = str(raw_v)
+                if len(col_map) > unparsable_overlay_limit:
+                    widened_to_text_cols.add(c_idx)
+                    auto_number_indices.discard(c_idx)
+                    col_types[c_idx] = pa.string()
+                    widen_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    widen_needed = True
+
+        # 2. Check int64 -> float64 widening for auto-"number" columns
         if auto_number_indices:
-            widen_needed = False
             for c_idx in list(auto_number_indices):
                 s_col = chunk_df[physical_names[c_idx]]
                 non_null = s_col.drop_nulls()
@@ -508,27 +593,54 @@ def _try_polars_fast_import(
                     col_types[c_idx] = pa.float64()
                     auto_number_indices.discard(c_idx)
                     widen_needed = True
-            if widen_needed:
-                schema = pa.schema(
-                    [
-                        pa.field(p_name, dtype)
-                        for p_name, dtype in zip(physical_names, col_types, strict=True)
-                    ]
+
+        if widen_needed:
+            schema = pa.schema(
+                [
+                    pa.field(p_name, dtype)
+                    for p_name, dtype in zip(physical_names, col_types, strict=True)
+                ]
+            )
+            if total_rows > 0:
+                writer.close()
+                ipc_path, writer = _widen_existing_ipc_file(
+                    ipc_path,
+                    schema,
+                    temp_store,
+                    cancel,
+                    text_overrides=widen_text_overrides or None,
                 )
-                if total_rows > 0:
-                    writer.close()
-                    ipc_path, writer = _widen_existing_ipc_file(
-                        ipc_path, schema, temp_store, cancel
-                    )
-                else:
-                    writer.abort()
-                    ipc_path = temp_store.next_path("base")
-                    writer = temp_store.create_writer(ipc_path, schema)
+            else:
+                writer.abort()
+                ipc_path = temp_store.next_path("base")
+                writer = temp_store.create_writer(ipc_path, schema)
 
         arrays: list[pa.Array] = []
         for idx_c, (p_name, pa_type) in enumerate(zip(physical_names, col_types, strict=True)):
             s_c = chunk_df[p_name]
-            if idx_c in auto_number_indices and pa.types.is_int64(pa_type):
+            if idx_c in widened_to_text_cols:
+                raw_s = chunk_df[f"__raw_{idx_c}"]
+                col_override = cfg.column_types.get(idx_c, "auto")
+                if col_override == "number":
+                    as_int = (
+                        pl.when(
+                            s_c.is_not_null()
+                            & (s_c == s_c.floor())
+                            & (s_c >= -9_223_372_036_854_775_000.0)
+                            & (s_c <= 9_223_372_036_854_775_000.0)
+                        )
+                        .then(s_c.cast(pl.Int64, strict=False).cast(pl.String, strict=False))
+                        .otherwise(s_c.cast(pl.String, strict=False))
+                    )
+                    merged_s = chunk_df.select(pl.coalesce([as_int, raw_s]).alias("_m"))["_m"]
+                else:
+                    merged_s = chunk_df.select(
+                        pl.coalesce([pl.col(p_name).cast(pl.String, strict=False), raw_s]).alias(
+                            "_m"
+                        )
+                    )["_m"]
+                arr = merged_s.to_arrow().cast(pa.string())
+            elif idx_c in auto_number_indices and pa.types.is_int64(pa_type):
                 arr = s_c.cast(pl.Int64, strict=False).to_arrow().cast(pa.int64())
             else:
                 arr = s_c.to_arrow().cast(pa_type)
@@ -581,6 +693,11 @@ def _try_polars_fast_import(
         writer.abort()
         raise
 
+    if unparsable_overrides_out is not None:
+        for c_idx, row_map in col_unparsable.items():
+            if row_map and c_idx < len(physical_names):
+                unparsable_overrides_out[physical_names[c_idx]] = row_map
+
     progress(100, f"Turbo-Import abgeschlossen ({total_rows:,} Zeilen).")
     column_refs = tuple(
         ColumnRef(
@@ -589,8 +706,13 @@ def _try_polars_fast_import(
             ipc_path=ipc_path,
             physical_name=p_name,
             dtype=_pa_type_to_polars(dtype),
+            is_date=(
+                import_column_type_to_date_mode(cfg.column_types.get(idx, "auto")) is not None
+            ),
         )
-        for name, p_name, dtype in zip(headers, physical_names, col_types, strict=True)
+        for idx, (name, p_name, dtype) in enumerate(
+            zip(headers, physical_names, col_types, strict=True)
+        )
     )
     return TableSnapshot(
         description=f"Datei geöffnet (Turbo): {file_path.name}",
@@ -610,6 +732,8 @@ def import_csv_to_ipc(
     progress: ProgressCallback = noop_progress,
     batch_size: int = BATCH_SIZE,
     memory_mode: MemoryMode = "eco",
+    unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
+    unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
 ) -> TableSnapshot:
     """Stream-import a CSV file into fixed-size uncompressed Arrow IPC RecordBatches."""
     if batch_size <= 0:
@@ -628,6 +752,8 @@ def import_csv_to_ipc(
             cancel=cancel,
             progress=progress,
             batch_size=batch_size,
+            unparsable_overrides_out=unparsable_overrides_out,
+            unparsable_overlay_limit=unparsable_overlay_limit,
         )
         if fast_snap is not None:
             return fast_snap
@@ -642,6 +768,8 @@ def import_csv_to_ipc(
     col_types: list[pa.DataType] = []
     schema: pa.Schema | None = None
     total_rows = 0
+    col_unparsable: dict[int, dict[int, str]] = {}
+    widened_to_text_cols: set[int] = set()
 
     def _close_writer() -> None:
         nonlocal writer
@@ -655,39 +783,91 @@ def import_csv_to_ipc(
             writer.abort()
             writer = None
 
+    def _numeric_col_as_text_array(
+        col_override: str,
+        col_vals: list[str | None],
+    ) -> pa.Array:
+        out_str: list[str | None] = []
+        for v in col_vals:
+            if v is None:
+                out_str.append(None)
+            elif not v.strip():
+                out_str.append(v)
+            elif col_override == "integer":
+                iv = parse_int_scalar(v)
+                out_str.append(v if iv is None else str(iv))
+            elif col_override == "float":
+                nv = parse_number_scalar(v)
+                out_str.append(v if nv is None else str(float(nv)))
+            else:
+                nv = parse_number_scalar(v)
+                out_str.append(v if nv is None else str(nv))
+        return pa.array(out_str, type=pa.string())
+
     def _convert_for_col(
-        c_idx: int, col_vals: list[str | None], dtype: pa.DataType
+        c_idx: int,
+        col_vals: list[str | None],
+        dtype: pa.DataType,
+        batch_start_row: int,
+        pending_text_overrides: dict[int, dict[int, str]],
     ) -> tuple[pa.Array | None, pa.DataType]:
         col_override = cfg.column_types.get(c_idx, "auto")
-        if col_override == "integer":
-            return (
-                pa.array([parse_int_scalar(v) for v in col_vals], type=pa.int64()),
-                pa.int64(),
-            )
-        if col_override == "float":
-            out_f = [
-                None if (nv := parse_number_scalar(v)) is None else float(nv)
-                for v in col_vals
-            ]
-            return pa.array(out_f, type=pa.float64()), pa.float64()
-        if col_override == "number":
-            parsed = [parse_number_scalar(v) for v in col_vals]
+        if col_override in ("integer", "float", "number"):
+            if c_idx in widened_to_text_cols or pa.types.is_string(dtype):
+                return _numeric_col_as_text_array(col_override, col_vals), pa.string()
+
+            if col_override == "integer":
+                parsed_i: list[int | None] = [parse_int_scalar(v) for v in col_vals]
+                for off, (raw_v, pv) in enumerate(zip(col_vals, parsed_i, strict=True)):
+                    if pv is None and raw_v is not None and raw_v.strip():
+                        col_unparsable.setdefault(c_idx, {})[batch_start_row + off] = raw_v
+                if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
+                    widened_to_text_cols.add(c_idx)
+                    pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    return None, pa.string()
+                return pa.array(parsed_i, type=pa.int64()), pa.int64()
+
+            if col_override == "float":
+                parsed_f: list[float | None] = [
+                    None if (nv := parse_number_scalar(v)) is None else float(nv)
+                    for v in col_vals
+                ]
+                for off, (raw_v, pv) in enumerate(zip(col_vals, parsed_f, strict=True)):
+                    if pv is None and raw_v is not None and raw_v.strip():
+                        col_unparsable.setdefault(c_idx, {})[batch_start_row + off] = raw_v
+                if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
+                    widened_to_text_cols.add(c_idx)
+                    pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                    return None, pa.string()
+                return pa.array(parsed_f, type=pa.float64()), pa.float64()
+
+            # col_override == "number"
+            parsed_n = [parse_number_scalar(v) for v in col_vals]
+            if pa.types.is_int64(dtype) and any(
+                isinstance(x, float)
+                or (isinstance(x, int) and not (INT64_MIN <= x <= INT64_MAX))
+                for x in parsed_n
+            ):
+                return None, pa.float64()
+
+            for off, (raw_v, pv) in enumerate(zip(col_vals, parsed_n, strict=True)):
+                if pv is None and raw_v is not None and raw_v.strip():
+                    col_unparsable.setdefault(c_idx, {})[batch_start_row + off] = raw_v
+            if len(col_unparsable.get(c_idx, ())) > unparsable_overlay_limit:
+                widened_to_text_cols.add(c_idx)
+                pending_text_overrides[c_idx] = col_unparsable.pop(c_idx)
+                return None, pa.string()
+
             if pa.types.is_int64(dtype):
-                if any(
-                    isinstance(x, float)
-                    or (isinstance(x, int) and not (INT64_MIN <= x <= INT64_MAX))
-                    for x in parsed
-                ):
-                    return None, pa.float64()
                 return (
                     pa.array(
-                        [None if x is None else int(x) for x in parsed], type=pa.int64()
+                        [None if x is None else int(x) for x in parsed_n], type=pa.int64()
                     ),
                     pa.int64(),
                 )
             return (
                 pa.array(
-                    [None if x is None else float(x) for x in parsed], type=pa.float64()
+                    [None if x is None else float(x) for x in parsed_n], type=pa.float64()
                 ),
                 pa.float64(),
             )
@@ -698,6 +878,9 @@ def import_csv_to_ipc(
 
         if cancel is not None:
             cancel.raise_if_cancelled()
+
+        batch_start_row = total_rows
+        pending_text_overrides: dict[int, dict[int, str]] = {}
 
         if schema is None:
             # First batch: allow header width to expand if any row in Batch 0 is wider
@@ -737,6 +920,19 @@ def import_csv_to_ipc(
                 else:
                     col_types.append(_infer_column_type(col_vals))
 
+            arrays: list[pa.Array] = []
+            for c_idx, (col_vals, dtype) in enumerate(zip(col_lists, col_types, strict=True)):
+                arr, eff_type = _convert_for_col(
+                    c_idx, col_vals, dtype, batch_start_row, pending_text_overrides
+                )
+                if arr is None:
+                    col_types[c_idx] = eff_type
+                    arr, _ = _convert_for_col(
+                        c_idx, col_vals, eff_type, batch_start_row, pending_text_overrides
+                    )
+                assert arr is not None
+                arrays.append(arr)
+
             schema = pa.schema(
                 [
                     pa.field(p_name, dtype)
@@ -745,12 +941,6 @@ def import_csv_to_ipc(
             )
             ipc_path = temp_store.next_path("base")
             writer = temp_store.create_writer(ipc_path, schema)
-
-            arrays: list[pa.Array] = []
-            for c_idx, (col_vals, dtype) in enumerate(zip(col_lists, col_types, strict=True)):
-                arr, _ = _convert_for_col(c_idx, col_vals, dtype)
-                assert arr is not None
-                arrays.append(arr)
 
             if batch_rows:
                 writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
@@ -777,11 +967,20 @@ def import_csv_to_ipc(
         new_types = list(col_types)
 
         for idx, (col_vals, dtype) in enumerate(zip(col_lists, col_types, strict=True)):
-            arr, effective_type = _convert_for_col(idx, col_vals, dtype)
+            arr, effective_type = _convert_for_col(
+                idx, col_vals, dtype, batch_start_row, pending_text_overrides
+            )
             if arr is None:
                 needs_widening = True
                 new_types[idx] = effective_type
-                arr, _ = _convert_for_col(idx, col_vals, effective_type)
+                arr, next_type = _convert_for_col(
+                    idx, col_vals, effective_type, batch_start_row, pending_text_overrides
+                )
+                if arr is None:
+                    new_types[idx] = next_type
+                    arr, _ = _convert_for_col(
+                        idx, col_vals, next_type, batch_start_row, pending_text_overrides
+                    )
                 if arr is None:
                     new_types[idx] = pa.string()
                     arr = pa.array(col_vals, type=pa.string())
@@ -798,7 +997,11 @@ def import_csv_to_ipc(
             )
             _close_writer()
             ipc_path, writer = _widen_existing_ipc_file(
-                ipc_path, schema, temp_store, cancel
+                ipc_path,
+                schema,
+                temp_store,
+                cancel,
+                text_overrides=pending_text_overrides or None,
             )
 
         assert writer is not None
@@ -886,6 +1089,11 @@ def import_csv_to_ipc(
             temp_store.remove_file(ipc_path)
         raise
 
+    if unparsable_overrides_out is not None:
+        for c_idx, row_map in col_unparsable.items():
+            if row_map and c_idx < len(physical_names):
+                unparsable_overrides_out[physical_names[c_idx]] = row_map
+
     assert ipc_path is not None
     column_refs = tuple(
         ColumnRef(
@@ -894,8 +1102,13 @@ def import_csv_to_ipc(
             ipc_path=ipc_path,
             physical_name=p_name,
             dtype=_pa_type_to_polars(dtype),
+            is_date=(
+                import_column_type_to_date_mode(cfg.column_types.get(idx, "auto")) is not None
+            ),
         )
-        for name, p_name, dtype in zip(headers, physical_names, col_types, strict=True)
+        for idx, (name, p_name, dtype) in enumerate(
+            zip(headers, physical_names, col_types, strict=True)
+        )
     )
 
     return TableSnapshot(

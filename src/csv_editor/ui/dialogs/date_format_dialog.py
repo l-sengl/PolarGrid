@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QRadioButton,
+    QScrollBar,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -37,6 +38,31 @@ from csv_editor.engine.types import (
     DateOrderMode,
     excel_col_name,
 )
+
+
+class _NoSnapBackScrollBar(QScrollBar):
+    """QScrollBar that clamps drag coordinates inside its bounds to prevent Windows snap-back."""
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self.isSliderDown():
+            pos = event.position()
+            max_x = float(max(0, self.width() - 1))
+            max_y = float(max(0, self.height() - 1))
+            cx = max(0.0, min(max_x, pos.x()))
+            cy = max(0.0, min(max_y, pos.y()))
+            if cx != pos.x() or cy != pos.y():
+                clamped = QPointF(cx, cy)
+                clamped_event = QMouseEvent(
+                    event.type(),
+                    clamped,
+                    self.mapToGlobal(clamped),
+                    event.button(),
+                    event.buttons(),
+                    event.modifiers(),
+                )
+                super().mouseMoveEvent(clamped_event)
+                return
+        super().mouseMoveEvent(event)
 
 
 class DateFormatDialog(QDialog):
@@ -114,10 +140,18 @@ class DateFormatDialog(QDialog):
 
         self.preset_list = QListWidget(tgt_group)
         self.preset_list.setMinimumHeight(140)
+        self.preset_list.setVerticalScrollBar(
+            _NoSnapBackScrollBar(Qt.Orientation.Vertical, self.preset_list)
+        )
+        self.preset_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.preset_list.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.preset_list.setUniformItemSizes(True)
+        self.preset_list.setWrapping(False)
         for label, pattern in DATE_FORMAT_PRESETS:
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, pattern)
             self.preset_list.addItem(item)
+        self.preset_list.verticalScrollBar().setSingleStep(24)
         self.preset_list.setCurrentRow(0)
         tgt_layout.addWidget(self.preset_list, 1)
 
@@ -178,6 +212,12 @@ class DateFormatDialog(QDialog):
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setWordWrap(False)
+        self.preview_table.setVerticalScrollBar(
+            _NoSnapBackScrollBar(Qt.Orientation.Vertical, self.preview_table)
+        )
+        self.preview_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.preview_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.preview_table.verticalScrollBar().setSingleStep(22)
         vh = self.preview_table.verticalHeader()
         vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         vh.setDefaultSectionSize(22)
@@ -210,7 +250,7 @@ class DateFormatDialog(QDialog):
         self.source_mode_combo.currentIndexChanged.connect(self._on_source_mode_changed)
         self.custom_source_edit.textChanged.connect(self._refresh_preview)
         self.preset_list.currentItemChanged.connect(self._on_preset_selected)
-        self.target_format_edit.textChanged.connect(self._refresh_preview)
+        self.target_format_edit.textChanged.connect(self._on_target_format_changed)
         self.locale_combo.currentIndexChanged.connect(self._refresh_preview)
         self.keep_unparsed_check.toggled.connect(self._refresh_preview)
         self.new_col_radio.toggled.connect(self.new_col_name_edit.setEnabled)
@@ -220,6 +260,11 @@ class DateFormatDialog(QDialog):
         self.custom_source_edit.setEnabled(is_custom)
         if is_custom:
             self.custom_source_edit.setFocus()
+        self._refresh_preview()
+
+    def _on_target_format_changed(self) -> None:
+        if self._syncing_preset:
+            return
         self._refresh_preview()
 
     def _on_preset_selected(

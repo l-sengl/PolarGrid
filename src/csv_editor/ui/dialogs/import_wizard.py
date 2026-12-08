@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -99,8 +101,8 @@ class ImportWizardDialog(QDialog):
         self._file_path = Path(file_path)
         self._updating_controls = False
         self._column_types: dict[int, ImportColumnType] = {}
-        self._selected_col_idx: int = 0
         self._last_headers: list[str] = []
+        self.column_type_combos: list[QComboBox] = []
 
         self.setWindowTitle(f"CSV-Import-Assistent — {self._file_path.name}")
         self.resize(900, 620)
@@ -192,18 +194,6 @@ class ImportWizardDialog(QDialog):
         preview_header_row.addWidget(preview_label)
         preview_header_row.addStretch(1)
 
-        self.selected_col_label = QLabel("Spaltentyp (Spalte A):", self)
-        preview_header_row.addWidget(self.selected_col_label)
-
-        self.column_type_combo = QComboBox(self)
-        for label, value in IMPORT_COLUMN_TYPE_OPTIONS:
-            self.column_type_combo.addItem(label, value)
-        self.column_type_combo.setToolTip(
-            "Klicken Sie auf einen Spaltenkopf in der Vorschau und wählen Sie den Spaltentyp "
-            "(wie in LibreOffice Calc)."
-        )
-        preview_header_row.addWidget(self.column_type_combo)
-
         preview_header_row.addWidget(QLabel("Datumsziel:", self))
         self.date_target_format_combo = QComboBox(self)
         for label, fmt in _IMPORT_DATE_TARGET_FORMATS:
@@ -212,18 +202,53 @@ class ImportWizardDialog(QDialog):
 
         root.addLayout(preview_header_row)
 
-        self.preview_table = QTableWidget(self)
+        # Coupled container: synced per-column type dropdown bar directly above preview table
+        self.preview_container = QWidget(self)
+        preview_container_layout = QVBoxLayout(self.preview_container)
+        preview_container_layout.setContentsMargins(0, 0, 0, 0)
+        preview_container_layout.setSpacing(0)
+
+        bar_height = max(28, self.date_target_format_combo.sizeHint().height() + 4)
+        self.column_type_bar = QWidget(self.preview_container)
+        self.column_type_bar.setFixedHeight(bar_height)
+
+        self._type_corner_label = QLabel("Typ:", self.column_type_bar)
+        self._type_corner_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self._type_clip_widget = QWidget(self.column_type_bar)
+
+        preview_container_layout.addWidget(self.column_type_bar)
+
+        self.preview_table = QTableWidget(self.preview_container)
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setWordWrap(False)
         vheader = self.preview_table.verticalHeader()
         vheader.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         vheader.setDefaultSectionSize(22)
-        self.preview_table.horizontalHeader().sectionClicked.connect(self._on_preview_col_selected)
-        self.preview_table.currentCellChanged.connect(
-            lambda _r, c, _pr, _pc: self._on_preview_col_selected(c) if c >= 0 else None
+        hheader = self.preview_table.horizontalHeader()
+        hheader.setDefaultSectionSize(135)
+        hheader.setMinimumSectionSize(75)
+        hheader.setStretchLastSection(False)
+        preview_container_layout.addWidget(self.preview_table, 1)
+
+        root.addWidget(self.preview_container, 1)
+
+        # Keep per-column dropdowns pixel-aligned during scroll, column resize, and layout changes
+        self.preview_table.horizontalScrollBar().valueChanged.connect(
+            self._sync_column_dropdown_geometries
         )
-        root.addWidget(self.preview_table, 1)
+        self.preview_table.horizontalScrollBar().rangeChanged.connect(
+            self._sync_column_dropdown_geometries
+        )
+        hheader.sectionResized.connect(self._sync_column_dropdown_geometries)
+        hheader.sectionMoved.connect(self._sync_column_dropdown_geometries)
+        hheader.geometriesChanged.connect(self._sync_column_dropdown_geometries)
+        vheader.geometriesChanged.connect(self._sync_column_dropdown_geometries)
+        self.preview_table.installEventFilter(self)
+        self.preview_table.viewport().installEventFilter(self)
+        self.column_type_bar.installEventFilter(self)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -247,52 +272,174 @@ class ImportWizardDialog(QDialog):
         self.eol_combo.currentIndexChanged.connect(self._on_option_changed)
         self.skip_rows_spin.valueChanged.connect(self._on_option_changed)
         self.has_header_check.toggled.connect(self._on_option_changed)
-        self.all_as_text_check.toggled.connect(self._on_option_changed)
-        self.column_type_combo.currentIndexChanged.connect(self._on_column_type_changed)
+        self.all_as_text_check.toggled.connect(self._on_all_as_text_toggled)
         self.date_target_format_combo.currentIndexChanged.connect(self._on_option_changed)
 
-    def _on_preview_col_selected(self, col_idx: int) -> None:
-        if col_idx < 0 or col_idx >= len(self._last_headers):
-            return
-        self._selected_col_idx = col_idx
-        col_name = self._last_headers[col_idx]
-        self.selected_col_label.setText(
-            f"Spaltentyp ({excel_col_name(col_idx)}: {col_name}):"
-        )
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._sync_column_dropdown_geometries)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched in (
+            self.preview_table,
+            self.preview_table.viewport(),
+            self.column_type_bar,
+        ) and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+            QEvent.Type.LayoutRequest,
+        ):
+            self._sync_column_dropdown_geometries()
+            if event.type() == QEvent.Type.Show:
+                QTimer.singleShot(0, self._sync_column_dropdown_geometries)
+        return super().eventFilter(watched, event)
+
+    def _effective_column_type(self, col_idx: int) -> ImportColumnType:
+        if self.all_as_text_check.isChecked():
+            return "text"
+        return self._column_types.get(col_idx, "auto")
+
+    def column_type_combo_for(self, col_idx: int) -> QComboBox:
+        """Return the per-column type selector QComboBox for `col_idx`."""
+        return self.column_type_combos[col_idx]
+
+    def _rebuild_column_dropdowns(self, headers: list[str]) -> None:
+        """Ensure exactly one synced QComboBox exists per preview column."""
+        if len(headers) != len(self.column_type_combos):
+            for old_combo in self.column_type_combos:
+                old_combo.setParent(None)
+                old_combo.deleteLater()
+            self.column_type_combos.clear()
+
+            for col_idx in range(len(headers)):
+                combo = QComboBox(self._type_clip_widget)
+                combo.setSizeAdjustPolicy(
+                    QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+                )
+                combo.setMinimumContentsLength(6)
+                for label, value in IMPORT_COLUMN_TYPE_OPTIONS:
+                    combo.addItem(label, value)
+                combo.view().setMinimumWidth(220)
+                combo.currentIndexChanged.connect(
+                    lambda _idx, c=col_idx: self._on_column_dropdown_changed(c)
+                )
+                combo.show()
+                self.column_type_combos.append(combo)
+
+        for col_idx, (combo, name) in enumerate(
+            zip(self.column_type_combos, headers, strict=True)
+        ):
+            combo.setToolTip(
+                f"Spaltentyp für {excel_col_name(col_idx)}: {name}"
+            )
+
+        self._sync_column_dropdown_values()
+        self._sync_column_dropdown_geometries()
+        QTimer.singleShot(0, self._sync_column_dropdown_geometries)
+
+    def _sync_column_dropdown_values(self) -> None:
+        """Synchronize all per-column dropdown selections without firing change signals."""
         self._updating_controls = True
         try:
-            cur_type = self._column_types.get(col_idx, "auto")
-            idx = self.column_type_combo.findData(cur_type)
-            if idx >= 0:
-                self.column_type_combo.setCurrentIndex(idx)
+            for col_idx, combo in enumerate(self.column_type_combos):
+                eff_type = self._effective_column_type(col_idx)
+                idx = combo.findData(eff_type)
+                if idx >= 0 and combo.currentIndex() != idx:
+                    combo.setCurrentIndex(idx)
         finally:
             self._updating_controls = False
 
-    def _on_column_type_changed(self) -> None:
+    def _sync_column_dropdown_geometries(self, *_args: object) -> None:
+        """Align every per-column QComboBox with its preview_table column header."""
+        hheader = self.preview_table.horizontalHeader()
+        vheader = self.preview_table.verticalHeader()
+        vp = self.preview_table.viewport()
+
+        vp_top_left = vp.mapTo(self.preview_container, QPoint(0, 0))
+        left_x = vp_top_left.x()
+        if left_x <= 0:
+            left_x = self.preview_table.frameWidth() + (
+                vheader.width() if vheader.isVisible() else 0
+            )
+
+        vp_width = vp.width()
+        if vp_width <= 0:
+            vp_width = max(0, self.column_type_bar.width() - left_x)
+
+        bar_h = self.column_type_bar.height()
+        self._type_corner_label.setGeometry(0, 0, max(0, left_x - 3), bar_h)
+        self._type_clip_widget.setGeometry(left_x, 0, max(0, vp_width), bar_h)
+
+        pad_y = 2
+        combo_h = max(20, bar_h - 2 * pad_y)
+        for col_idx, combo in enumerate(self.column_type_combos):
+            sec_x = hheader.sectionViewportPosition(col_idx)
+            sec_w = hheader.sectionSize(col_idx)
+            combo.setGeometry(sec_x + 1, pad_y, max(0, sec_w - 2), combo_h)
+
+    def _on_all_as_text_toggled(self, checked: bool) -> None:
         if self._updating_controls:
             return
-        col_type: ImportColumnType = self.column_type_combo.currentData() or "auto"
-        if col_type == "auto":
-            self._column_types.pop(self._selected_col_idx, None)
+        if checked:
+            self._column_types.clear()
         else:
-            self._column_types[self._selected_col_idx] = col_type
+            # Blanket Text columns switch back to Standard ("auto") when unchecked manually
+            self._column_types = {
+                k: v for k, v in self._column_types.items() if v != "text"
+            }
+        self._sync_column_dropdown_values()
+        self.refresh_preview()
+
+    def _on_column_dropdown_changed(self, col_idx: int) -> None:
+        if self._updating_controls:
+            return
+        if col_idx < 0 or col_idx >= len(self.column_type_combos):
+            return
+        col_type: ImportColumnType = self.column_type_combos[col_idx].currentData() or "auto"
+        self._apply_column_type_change(col_idx, col_type)
+
+    def _apply_column_type_change(self, col_idx: int, col_type: ImportColumnType) -> None:
+        if col_idx < 0:
+            return
+        num_cols = len(self._last_headers)
+
+        if self.all_as_text_check.isChecked():
+            if col_type == "text":
+                self._sync_column_dropdown_values()
+                return
+            # Diverging one column from global "all_as_text": uncheck the global box
+            # while explicitly preserving all other columns as "text".
+            self._column_types = {i: "text" for i in range(num_cols) if i != col_idx}
+            if col_type != "auto":
+                self._column_types[col_idx] = col_type
+            self._updating_controls = True
+            try:
+                self.all_as_text_check.setChecked(False)
+            finally:
+                self._updating_controls = False
+        else:
+            if col_type == "auto":
+                self._column_types.pop(col_idx, None)
+            else:
+                self._column_types[col_idx] = col_type
+
+            # Reverse feedback: if every visible column is now "text", re-check all_as_text
+            if num_cols > 0 and all(
+                self._column_types.get(i, "auto") == "text" for i in range(num_cols)
+            ):
+                self._column_types.clear()
+                self._updating_controls = True
+                try:
+                    self.all_as_text_check.setChecked(True)
+                finally:
+                    self._updating_controls = False
+
+        self._sync_column_dropdown_values()
         self.refresh_preview()
 
     def set_column_type(self, col_idx: int, col_type: ImportColumnType) -> None:
         """Programmatically set a column's import type and refresh the preview."""
-        if col_type == "auto":
-            self._column_types.pop(col_idx, None)
-        else:
-            self._column_types[col_idx] = col_type
-        if col_idx == self._selected_col_idx:
-            self._updating_controls = True
-            try:
-                idx = self.column_type_combo.findData(col_type)
-                if idx >= 0:
-                    self.column_type_combo.setCurrentIndex(idx)
-            finally:
-                self._updating_controls = False
-        self.refresh_preview()
+        self._apply_column_type_change(col_idx, col_type)
 
     def _on_delimiter_combo_changed(self) -> None:
         is_custom = self.delimiter_combo.currentData() == "__custom__"
@@ -321,6 +468,16 @@ class ImportWizardDialog(QDialog):
         line_terminator: LineTerminatorOption = self.eol_combo.currentData()
 
         target_fmt = str(self.date_target_format_combo.currentData() or "YYYY-MM-DD")
+        all_as_text = self.all_as_text_check.isChecked()
+        if all_as_text:
+            effective_col_types: dict[int, ImportColumnType] = {}
+        elif self._last_headers:
+            num_cols = len(self._last_headers)
+            effective_col_types = {
+                k: v for k, v in self._column_types.items() if 0 <= k < num_cols
+            }
+        else:
+            effective_col_types = dict(self._column_types)
 
         return CsvImportConfig(
             path=self._file_path,
@@ -330,8 +487,8 @@ class ImportWizardDialog(QDialog):
             line_terminator=line_terminator,
             has_header=self.has_header_check.isChecked(),
             skip_rows=self.skip_rows_spin.value(),
-            all_as_text=self.all_as_text_check.isChecked(),
-            column_types=dict(self._column_types),
+            all_as_text=all_as_text,
+            column_types=effective_col_types,
             import_date_target_format=target_fmt,
         )
 
@@ -378,6 +535,10 @@ class ImportWizardDialog(QDialog):
                 self.skip_rows_spin.setValue(cfg.skip_rows)
                 self.has_header_check.setChecked(cfg.has_header)
                 self.all_as_text_check.setChecked(cfg.all_as_text)
+                if cfg.all_as_text:
+                    self._column_types.clear()
+                else:
+                    self._column_types = dict(cfg.column_types)
             finally:
                 self._updating_controls = False
 
@@ -394,14 +555,20 @@ class ImportWizardDialog(QDialog):
 
         headers = result.preview_headers
         rows = result.preview_rows
+        col_count_changed = len(headers) != self.preview_table.columnCount()
         self._last_headers = list(headers)
-        self.preview_table.clear()
-        self.preview_table.setColumnCount(len(headers))
+
+        if col_count_changed:
+            self.preview_table.clear()
+            self.preview_table.setColumnCount(len(headers))
+        else:
+            self.preview_table.clearContents()
+
         self.preview_table.setRowCount(len(rows))
         self.preview_table.setHorizontalHeaderLabels(
             [
                 f"{excel_col_name(i)}: {name}"
-                f"{_COL_TYPE_BADGE.get(self._column_types.get(i, 'auto'), '')}"
+                f"{_COL_TYPE_BADGE.get(self._effective_column_type(i), '')}"
                 for i, name in enumerate(headers)
             ]
         )
@@ -409,6 +576,4 @@ class ImportWizardDialog(QDialog):
             for c_idx, cell in enumerate(row):
                 self.preview_table.setItem(r_idx, c_idx, QTableWidgetItem(cell))
 
-        if headers:
-            clamped = min(self._selected_col_idx, len(headers) - 1)
-            self._on_preview_col_selected(clamped)
+        self._rebuild_column_dropdowns(headers)

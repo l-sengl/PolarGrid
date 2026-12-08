@@ -741,6 +741,7 @@ def apply_date_conversion_op(
             ipc_path=sidecar_path,
             physical_name=physical_name,
             dtype=pl.String(),
+            is_date=True,
         )
 
         if config.in_place:

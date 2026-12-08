@@ -165,7 +165,7 @@ def test_save_workflow_preserves_dialect_tracks_dirty_and_guards_close(
         CsvImportConfig(path=src_csv, delimiter=",", line_terminator="auto", all_as_text=True)
     )
     qtbot.waitUntil(
-        lambda: win.table_model.snapshot is not None and win.table_model.rowCount() == 2,
+        lambda: win.table_model.snapshot is not None and win.table_model.data_row_count == 2,
         timeout=5000,
     )
     qtbot.waitUntil(lambda: 0 in win.table_model.cached_page_indices, timeout=3000)

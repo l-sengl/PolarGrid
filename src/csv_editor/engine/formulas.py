@@ -1501,6 +1501,7 @@ def apply_expression_column_op(
             ipc_path=sidecar_path,
             physical_name=physical_name,
             dtype=_arrow_to_polars(target_arrow_type),
+            is_date=False,
         )
         new_cols = tuple(
             new_ref if c.col_id == overwrite_col.col_id else c for c in snapshot.columns

@@ -218,7 +218,7 @@ def test_main_window_locked_file_read_only_and_working_copy(qtbot, tmp_path: Pat
             CsvImportConfig(path=csv_file, delimiter=";", all_as_text=True)
         )
         qtbot.waitUntil(
-            lambda: win1.table_model.snapshot is not None and win1.table_model.rowCount() == 1,
+            lambda: win1.table_model.snapshot is not None and win1.table_model.data_row_count == 1,
             timeout=5000,
         )
         assert win1.doc_open_mode == "normal"

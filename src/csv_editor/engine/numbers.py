@@ -866,6 +866,7 @@ def apply_column_type_conversion_op(
             ipc_path=sidecar_path,
             physical_name=physical_name,
             dtype=final_dtype,
+            is_date=False,
         )
 
         if config.in_place:

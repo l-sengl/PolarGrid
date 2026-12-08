@@ -319,17 +319,21 @@ class CsvEngine:
         progress: ProgressCallback = noop_progress,
     ) -> TableSnapshot:
         """Stream-import a CSV file into 65,536-row uncompressed Arrow IPC batches."""
+        unparsable_overrides: dict[str, dict[int, str]] = {}
         snapshot = import_csv_to_ipc(
             cfg,
             self._temp_store,
             cancel=cancel,
             progress=progress,
             memory_mode=self._temp_store.memory_mode,
+            unparsable_overrides_out=unparsable_overrides,
         )
         with self._lock:
             self._undo_stack.clear()
             self._redo_stack.clear()
-            self._overlays = {0: EditOverlay()}
+            self._overlays = {
+                0: EditOverlay(unparsable_overrides) if unparsable_overrides else EditOverlay()
+            }
             self._formulas = {0: {}}
             self._next_overlay_version = 1
             self._next_inserted_row_idx = 0
@@ -473,6 +477,22 @@ class CsvEngine:
         with self._lock:
             return len(self._redo_stack) > 0
 
+    @property
+    def undo_description(self) -> str | None:
+        """Return the description of the last action that `undo()` would revert, if any."""
+        with self._lock:
+            if not self._undo_stack or self._current_snapshot is None:
+                return None
+            return self._current_snapshot.description or None
+
+    @property
+    def redo_description(self) -> str | None:
+        """Return the description of the next action that `redo()` would re-apply, if any."""
+        with self._lock:
+            if not self._redo_stack:
+                return None
+            return self._redo_stack[-1].description or None
+
     def undo(self) -> TableSnapshot:
         """Revert to the previous TableSnapshot in O(1)."""
         with self._lock:
@@ -576,8 +596,10 @@ class CsvEngine:
         insert_pos: int,
         new_ids: np.ndarray,
         cancel: CancelToken | None = None,
+        progress: ProgressCallback | None = None,
     ) -> Path:
         """Return a new `rows_XXXX.arrow` with `new_ids` inserted at `insert_pos`."""
+        expected_total = max(1, total_rows + int(new_ids.size))
 
         def _gen() -> Iterator[np.ndarray]:
             pos = 0
@@ -595,10 +617,117 @@ class CsvEngine:
                 else:
                     yield chunk
                 pos += n
+                if progress is not None and total_rows > BATCH_SIZE:
+                    pct = min(95, int((pos * 95) // expected_total))
+                    progress(pct, f"Erweitere Zeilenindex ({pct} %)...")
             if not inserted:
                 yield new_ids
 
         return self._write_row_id_chunks(_gen(), cancel=cancel)
+
+    @staticmethod
+    def _next_default_column_name(existing_names: set[str], target_1based_idx: int) -> str:
+        """Return a collision-free default column name like `Spalte_4`."""
+        n = max(1, target_1based_idx)
+        candidate = f"Spalte_{n}"
+        while candidate in existing_names:
+            n += 1
+            candidate = f"Spalte_{n}"
+        return candidate
+
+    def _materialize_extra_columns(
+        self,
+        snapshot: TableSnapshot,
+        target_col_count: int,
+    ) -> tuple[list[ColumnRef], list[RecipeStep]]:
+        """Append empty O(1) logical columns up to `target_col_count` without touching IPC data."""
+        cols = list(snapshot.columns)
+        if target_col_count <= len(cols):
+            return cols, []
+
+        existing_names = {c.name for c in cols}
+        steps: list[RecipeStep] = []
+        while len(cols) < target_col_count:
+            col_idx = len(cols)
+            col_name = self._next_default_column_name(existing_names, col_idx + 1)
+            existing_names.add(col_name)
+            new_col_id = f"col_{uuid.uuid4().hex[:12]}"
+            cols.append(
+                ColumnRef(
+                    col_id=new_col_id,
+                    name=col_name,
+                    ipc_path=None,
+                    physical_name=new_col_id,
+                    dtype=pl.String(),
+                )
+            )
+            steps.append(
+                RecipeStep(
+                    kind="insert_column",
+                    params={"at_idx": col_idx, "name": col_name},
+                    label=f'Spalte einfügen: "{col_name}"',
+                )
+            )
+        return cols, steps
+
+    def _materialize_extra_rows(
+        self,
+        snapshot: TableSnapshot,
+        extra_rows: int,
+        cancel: CancelToken | None = None,
+        progress: ProgressCallback | None = None,
+    ) -> tuple[Path | None, Path | None, list[int]]:
+        """Append `extra_rows` synthetic (`INSERTED_ROW_BIT`) rows to base/view row indices."""
+        if extra_rows <= 0:
+            return snapshot.base_row_ids_path, snapshot.view_row_ids_path, []
+
+        start_idx = self._next_inserted_row_idx
+        new_ids = np.arange(
+            start_idx,
+            start_idx + extra_rows,
+            dtype=np.uint32,
+        ) | np.uint32(INSERTED_ROW_BIT)
+        appended_pids = [int(x) for x in new_ids.tolist()]
+
+        created_paths: list[Path] = []
+        try:
+            if snapshot.view_row_ids_path is None:
+                new_base_path = self._insert_into_row_ids(
+                    snapshot.base_row_ids_path,
+                    snapshot.total_rows,
+                    snapshot.total_rows,
+                    new_ids,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                created_paths.append(new_base_path)
+                new_view_path: Path | None = None
+            else:
+                new_view_path = self._insert_into_row_ids(
+                    snapshot.view_row_ids_path,
+                    snapshot.visible_rows,
+                    snapshot.visible_rows,
+                    new_ids,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                created_paths.append(new_view_path)
+                new_base_path = self._insert_into_row_ids(
+                    snapshot.base_row_ids_path,
+                    snapshot.total_rows,
+                    snapshot.total_rows,
+                    new_ids,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                created_paths.append(new_base_path)
+        except BaseException:
+            for p in created_paths:
+                self._temp_store.remove_file(p)
+            raise
+
+        self._next_inserted_row_idx = start_idx + extra_rows
+        return new_base_path, new_view_path, appended_pids
 
     def _resolve_visual_rows(
         self,
@@ -837,6 +966,279 @@ class CsvEngine:
                 formulas=new_formulas if new_formulas is not None else cur_formulas,
             )
 
+    def materialize_and_set_cells(
+        self,
+        edits: Sequence[tuple[int, int, Any]],
+        *,
+        target_min_rows: int | None = None,
+        target_min_cols: int | None = None,
+        description: str = "Zellen bearbeiten",
+        cancel: CancelToken | None = None,
+        progress: ProgressCallback = noop_progress,
+    ) -> TableSnapshot:
+        """Atomically materialize phantom columns/rows and write `(row, col_idx, value)` edits.
+
+        All newly created empty columns (`ColumnRef(ipc_path=None, dtype=pl.String())`),
+        synthetic rows (`INSERTED_ROW_BIT`), cell values, Calc formulas (`=...`), and
+        `insert_column` recipe steps are committed in a SINGLE Undo snapshot.
+        """
+        with self._lock:
+            snapshot = self.current_snapshot
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+
+            for vrow, col_idx, _val in edits:
+                if vrow < 0:
+                    raise IndexError(f"Visual row must be >= 0, got {vrow}")
+                if col_idx < 0:
+                    raise IndexError(f"Column index must be >= 0, got {col_idx}")
+
+            max_edit_row = max((r for r, _, _ in edits), default=-1)
+            max_edit_col = max((c for _, c, _ in edits), default=-1)
+            needed_rows = max(
+                snapshot.visible_rows,
+                max_edit_row + 1,
+                int(target_min_rows) if target_min_rows is not None else 0,
+            )
+            needed_cols = max(
+                len(snapshot.columns),
+                max_edit_col + 1,
+                int(target_min_cols) if target_min_cols is not None else 0,
+            )
+
+            extra_cols = needed_cols - len(snapshot.columns)
+            extra_rows = needed_rows - snapshot.visible_rows
+            if not edits and extra_cols <= 0 and extra_rows <= 0:
+                return snapshot
+
+            progress(0, "Materialisiere Arbeitsbereich...")
+            cols, col_steps = self._materialize_extra_columns(snapshot, needed_cols)
+
+            created_row_paths: list[Path] = []
+            new_base_path, new_view_path, appended_pids = self._materialize_extra_rows(
+                snapshot,
+                extra_rows,
+                cancel=cancel,
+                progress=progress,
+            )
+            if new_base_path is not snapshot.base_row_ids_path and new_base_path is not None:
+                created_row_paths.append(new_base_path)
+            if new_view_path is not snapshot.view_row_ids_path and new_view_path is not None:
+                created_row_paths.append(new_view_path)
+
+            try:
+                new_total_rows = snapshot.total_rows + max(0, extra_rows)
+                new_visible_rows = snapshot.visible_rows + max(0, extra_rows)
+
+                expanded_snap = replace(
+                    snapshot,
+                    columns=tuple(cols),
+                    base_row_ids_path=new_base_path,
+                    total_rows=new_total_rows,
+                    view_row_ids_path=new_view_path,
+                    visible_rows=new_visible_rows,
+                )
+
+                cur_overlay = self._get_overlay_for(snapshot)
+                cur_formulas = self._get_formulas_for(snapshot)
+                new_formulas: dict[str, dict[int, str]] | None = None
+
+                # Bulk-resolve existing row IDs; new rows come from appended_pids
+                existing_vrows = [r for r, _, _ in edits if r < snapshot.visible_rows]
+                resolved_existing = (
+                    self._resolve_visual_rows(snapshot, existing_vrows) if existing_vrows else []
+                )
+                existing_iter = iter(resolved_existing)
+
+                edits_by_col: dict[str, dict[int, Any]] = {}
+                for vrow, col_idx, raw_val in edits:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    pid = (
+                        next(existing_iter)
+                        if vrow < snapshot.visible_rows
+                        else appended_pids[vrow - snapshot.visible_rows]
+                    )
+                    col_ref = cols[col_idx]
+                    col_id = col_ref.col_id
+
+                    if isinstance(raw_val, str) and raw_val.startswith("="):
+                        computed_val = evaluate_calc_formula(
+                            raw_val, expanded_snap, cur_overlay, self._temp_store
+                        )
+                        if new_formulas is None:
+                            new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+                        new_formulas.setdefault(col_id, {})[pid] = raw_val
+                        val = computed_val
+                    else:
+                        val = coerce_value_for_column_dtype(raw_val, col_ref.dtype)
+                        if col_id in cur_formulas and pid in cur_formulas[col_id]:
+                            if new_formulas is None:
+                                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+                            new_formulas.get(col_id, {}).pop(pid, None)
+
+                    col_map = edits_by_col.get(col_id)
+                    if col_map is None:
+                        edits_by_col[col_id] = {pid: val}
+                    else:
+                        col_map[pid] = val
+
+                new_overlay = cur_overlay.with_edits(edits_by_col) if edits_by_col else cur_overlay
+                final_cols, new_overlay = promote_oversized_columns(
+                    columns=tuple(cols),
+                    physical_row_count=snapshot.physical_row_count,
+                    overlay=new_overlay,
+                    temp_store=self._temp_store,
+                    threshold=OVERLAY_PROMOTION_THRESHOLD,
+                    cancel=cancel,
+                    progress=progress,
+                )
+
+                new_ver = (
+                    self._alloc_overlay_version()
+                    if (edits_by_col or new_formulas is not None)
+                    else snapshot.overlay_version
+                )
+                progress(100, "Zellen aktualisiert.")
+                new_snap = replace(
+                    expanded_snap,
+                    description=description,
+                    columns=final_cols,
+                    overlay_version=new_ver,
+                )
+                return self._push_snapshot(
+                    new_snap,
+                    overlay=new_overlay if new_ver != snapshot.overlay_version else None,
+                    formulas=new_formulas if new_formulas is not None else cur_formulas,
+                    recipe_steps=col_steps,
+                )
+            except BaseException:
+                for p in created_row_paths:
+                    self._temp_store.remove_file(p)
+                raise
+
+    def materialize_and_fill_selection(
+        self,
+        row_slice: slice,
+        col_indices: Sequence[int],
+        value_or_formula: str,
+        cancel: CancelToken | None = None,
+        progress: ProgressCallback = noop_progress,
+    ) -> TableSnapshot:
+        """Atomically materialize phantom columns/rows and fill a rectangular selection."""
+        with self._lock:
+            snapshot = self.current_snapshot
+            unique_col_indices = sorted({c for c in col_indices if c >= 0})
+            if not unique_col_indices:
+                return snapshot
+
+            raw_start = 0 if row_slice.start is None else max(0, row_slice.start)
+            raw_stop = snapshot.visible_rows if row_slice.stop is None else max(0, row_slice.stop)
+            raw_step = 1 if row_slice.step is None else row_slice.step
+            if raw_step <= 0 or raw_stop <= raw_start:
+                return snapshot
+
+            # Clearing ("") must never materialize unused phantom cells
+            if value_or_formula == "":
+                real_col_ids = [
+                    snapshot.columns[c].col_id
+                    for c in unique_col_indices
+                    if c < len(snapshot.columns)
+                ]
+                clipped_stop = min(raw_stop, snapshot.visible_rows)
+                if not real_col_ids or clipped_stop <= raw_start:
+                    return snapshot
+                return self.fill_selection(
+                    slice(raw_start, clipped_stop, raw_step),
+                    real_col_ids,
+                    "",
+                    cancel=cancel,
+                    progress=progress,
+                )
+
+            needed_cols = max(len(snapshot.columns), unique_col_indices[-1] + 1)
+            needed_rows = max(snapshot.visible_rows, raw_stop)
+            extra_cols = needed_cols - len(snapshot.columns)
+            extra_rows = needed_rows - snapshot.visible_rows
+
+            if extra_cols <= 0 and extra_rows <= 0:
+                col_ids = [snapshot.columns[c].col_id for c in unique_col_indices]
+                return self.fill_selection(
+                    slice(raw_start, raw_stop, raw_step),
+                    col_ids,
+                    value_or_formula,
+                    cancel=cancel,
+                    progress=progress,
+                )
+
+            # Fast atomic path via materialize_and_set_cells for moderate cell counts
+            row_count = len(range(raw_start, raw_stop, raw_step))
+            if row_count * len(unique_col_indices) <= 50_000 and not (
+                isinstance(value_or_formula, str) and value_or_formula.startswith("=")
+            ):
+                edits = [
+                    (r, c, value_or_formula)
+                    for r in range(raw_start, raw_stop, raw_step)
+                    for c in unique_col_indices
+                ]
+                return self.materialize_and_set_cells(
+                    edits,
+                    target_min_rows=needed_rows,
+                    target_min_cols=needed_cols,
+                    description="Auswahl füllen",
+                    cancel=cancel,
+                    progress=progress,
+                )
+
+            # Large / formula rectangular fill extending into phantom cols/rows in 1 Undo step
+            progress(0, "Fülle Auswahl...")
+            cols, col_steps = self._materialize_extra_columns(snapshot, needed_cols)
+            created_row_paths: list[Path] = []
+            new_base_path, new_view_path, _appended_pids = self._materialize_extra_rows(
+                snapshot,
+                extra_rows,
+                cancel=cancel,
+                progress=progress,
+            )
+            if new_base_path is not snapshot.base_row_ids_path and new_base_path is not None:
+                created_row_paths.append(new_base_path)
+            if new_view_path is not snapshot.view_row_ids_path and new_view_path is not None:
+                created_row_paths.append(new_view_path)
+
+            try:
+                expanded_snap = replace(
+                    snapshot,
+                    columns=tuple(cols),
+                    base_row_ids_path=new_base_path,
+                    total_rows=snapshot.total_rows + max(0, extra_rows),
+                    view_row_ids_path=new_view_path,
+                    visible_rows=snapshot.visible_rows + max(0, extra_rows),
+                )
+                col_ids = [cols[c].col_id for c in unique_col_indices]
+                fill_res = self._fill_selection_on_snapshot(
+                    snapshot=expanded_snap,
+                    row_slice=slice(raw_start, raw_stop, raw_step),
+                    col_ids=col_ids,
+                    value_or_formula=value_or_formula,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                if fill_res is None:
+                    for p in created_row_paths:
+                        self._temp_store.remove_file(p)
+                    return snapshot
+                new_snap, new_overlay, new_formulas = fill_res
+                return self._push_snapshot(
+                    new_snap,
+                    overlay=new_overlay,
+                    formulas=new_formulas,
+                    recipe_steps=col_steps,
+                )
+            except BaseException:
+                for p in created_row_paths:
+                    self._temp_store.remove_file(p)
+                raise
+
     def fill_selection(
         self,
         row_slice: slice,
@@ -848,247 +1250,270 @@ class CsvEngine:
         """Overwrite a rectangular multi-cell selection with a value or formula."""
         with self._lock:
             snapshot = self.current_snapshot
-            start, stop, step = row_slice.indices(snapshot.visible_rows)
-            target_vrows = range(start, stop, step)
-            target_count = len(target_vrows)
-            if target_count == 0 or not col_ids:
-                return snapshot
-
-            col_map = {c.col_id: c for c in snapshot.columns}
-            unique_col_ids: list[str] = []
-            seen: set[str] = set()
-            for cid in col_ids:
-                if cid not in col_map:
-                    raise KeyError(f"Unknown column id: {cid!r}")
-                if cid not in seen:
-                    seen.add(cid)
-                    unique_col_ids.append(cid)
-
-            progress(0, "Fülle Auswahl...")
-            cur_overlay = self._get_overlay_for(snapshot)
-            cur_formulas = self._get_formulas_for(snapshot)
-            new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-            row_ids_path = self._active_row_ids_path(snapshot)
-            updated_cols = list(snapshot.columns)
-            col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
-
-            def _selection_mask() -> tuple[
-                tuple[int, int] | None, np.ndarray | None, list[int]
-            ]:
-                if row_ids_path is None and step == 1:
-                    return (start, stop), None, []
-                mask = np.zeros(snapshot.physical_row_count, dtype=np.bool_)
-                ins: list[int] = []
-                if step == 1:
-                    pos = start
-                    while pos < stop:
-                        if cancel is not None:
-                            cancel.raise_if_cancelled()
-                        take = min(BATCH_SIZE, stop - pos)
-                        chunk_pids = (
-                            read_row_ids_slice(row_ids_path, pos, take, self._temp_store)
-                            if row_ids_path is not None
-                            else list(range(pos, pos + take))
-                        )
-                        for pid in chunk_pids:
-                            if pid >= INSERTED_ROW_BIT:
-                                ins.append(pid)
-                            elif 0 <= pid < snapshot.physical_row_count:
-                                mask[pid] = True
-                        pos += take
-                else:
-                    vrow_list = list(target_vrows)
-                    for chunk_start in range(0, len(vrow_list), BATCH_SIZE):
-                        if cancel is not None:
-                            cancel.raise_if_cancelled()
-                        chunk_pids = self._resolve_visual_rows(
-                            snapshot, vrow_list[chunk_start : chunk_start + BATCH_SIZE]
-                        )
-                        for pid in chunk_pids:
-                            if pid >= INSERTED_ROW_BIT:
-                                ins.append(pid)
-                            elif 0 <= pid < snapshot.physical_row_count:
-                                mask[pid] = True
-                return None, mask, ins
-
-            if isinstance(value_or_formula, str) and value_or_formula.startswith("="):
-                compiler = FormulaCompiler(snapshot, cur_overlay, self._temp_store)
-                base_col_idx = col_idx_map[unique_col_ids[0]]
-                cached_mask: tuple[tuple[int, int] | None, np.ndarray | None, list[int]] | None = (
-                    None
-                )
-                cached_vlist: list[int] | None = None
-                cached_pids: Sequence[int] | None = None
-
-                for cid in unique_col_ids:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    c_idx = col_idx_map[cid]
-                    col_formula = shift_calc_formula(
-                        value_or_formula, row_delta=0, col_delta=c_idx - base_col_idx
-                    )
-                    compiled = compiler.try_compile(col_formula, source_row=start)
-                    if (
-                        compiled is not None
-                        and snapshot.physical_row_count > 0
-                        and (
-                            target_count + cur_overlay.col_edit_count(cid)
-                            > OVERLAY_PROMOTION_THRESHOLD
-                            or target_count > 10_000
-                        )
-                    ):
-                        if cached_mask is None:
-                            cached_mask = _selection_mask()
-                        contig, pmask, ins_pids = cached_mask
-                        ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
-                        new_ref, cur_overlay = self._stream_compiled_formula_to_sidecar(
-                            col_ref=updated_cols[c_idx],
-                            snapshot=snapshot,
-                            overlay=cur_overlay,
-                            expr=compiled.expr,
-                            ref_cols=ref_cols,
-                            contiguous_range=contig,
-                            phys_mask=pmask,
-                            cancel=cancel,
-                            progress=progress,
-                        )
-                        updated_cols[c_idx] = new_ref
-                        new_formulas.pop(cid, None)
-                        if ins_pids:
-                            ins_vals = _eval_batch_polars_expr(
-                                compiled.expr, ref_cols, ins_pids, cur_overlay, self._temp_store
-                            )
-                            cur_overlay = cur_overlay.with_edits(
-                                {cid: dict(zip(ins_pids, ins_vals, strict=True))}
-                            )
-                        continue
-
-                    if cached_vlist is None or cached_pids is None:
-                        cached_vlist = list(target_vrows)
-                        if row_ids_path is None:
-                            cached_pids = list(target_vrows)
-                        elif step == 1:
-                            cached_pids = read_row_ids_slice(
-                                row_ids_path, start, target_count, self._temp_store
-                            )
-                        else:
-                            cached_pids = self._resolve_visual_rows(snapshot, cached_vlist)
-
-                    col_fmap = new_formulas.setdefault(cid, {})
-                    if compiled is not None:
-                        ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
-                        comp_vals = _eval_batch_polars_expr(
-                            compiled.expr, ref_cols, cached_pids, cur_overlay, self._temp_store
-                        )
-                        cur_overlay = cur_overlay.with_edits(
-                            {cid: dict(zip(cached_pids, comp_vals, strict=True))}
-                        )
-                        for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
-                            col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
-                    else:
-                        col_updates: dict[int, Any] = {}
-                        for idx_r, (vrow, pid) in enumerate(
-                            zip(cached_vlist, cached_pids, strict=True)
-                        ):
-                            if (idx_r & 1023) == 0 and cancel is not None:
-                                cancel.raise_if_cancelled()
-                            delta = vrow - start
-                            col_updates[pid] = evaluate_calc_formula(
-                                col_formula,
-                                snapshot,
-                                cur_overlay,
-                                self._temp_store,
-                                row_shift=delta,
-                            )
-                            if target_count <= 10_000:
-                                col_fmap[pid] = shift_calc_formula(col_formula, delta)
-                        cur_overlay = cur_overlay.with_edits({cid: col_updates})
-            else:
-                # Determine which columns will exceed OVERLAY_PROMOTION_THRESHOLD
-                streaming_col_ids: set[str] = set()
-                for cid in unique_col_ids:
-                    if (
-                        snapshot.physical_row_count > 0
-                        and target_count + cur_overlay.col_edit_count(cid)
-                        > OVERLAY_PROMOTION_THRESHOLD
-                    ):
-                        streaming_col_ids.add(cid)
-
-                # 1. Handle large (> 100k) columns directly via streaming sidecar (bounded RAM)
-                if streaming_col_ids:
-                    contiguous_range, phys_mask, inserted_pids = _selection_mask()
-                    for cid in unique_col_ids:
-                        if cid not in streaming_col_ids:
-                            continue
-                        c_idx = col_idx_map[cid]
-                        coerced_fill = coerce_value_for_column_dtype(
-                            value_or_formula, updated_cols[c_idx].dtype
-                        )
-                        new_col_ref, cur_overlay = self._stream_fill_column_to_sidecar(
-                            col_ref=updated_cols[c_idx],
-                            physical_row_count=snapshot.physical_row_count,
-                            overlay=cur_overlay,
-                            fill_value=coerced_fill,
-                            contiguous_range=contiguous_range,
-                            phys_mask=phys_mask,
-                            cancel=cancel,
-                            progress=progress,
-                        )
-                        updated_cols[c_idx] = new_col_ref
-                        new_formulas.pop(cid, None)
-                        if inserted_pids:
-                            cur_overlay = cur_overlay.with_edits(
-                                {cid: {pid: coerced_fill for pid in inserted_pids}}
-                            )
-
-                # 2. Handle small/medium columns in EditOverlay
-                overlay_col_ids = [cid for cid in unique_col_ids if cid not in streaming_col_ids]
-                if overlay_col_ids:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    if row_ids_path is None:
-                        phys_ids = list(target_vrows)
-                    elif step == 1:
-                        phys_ids = read_row_ids_slice(
-                            row_ids_path, start, target_count, self._temp_store
-                        )
-                    else:
-                        phys_ids = self._resolve_visual_rows(snapshot, list(target_vrows))
-
-                    edits_by_col = {}
-                    for cid in overlay_col_ids:
-                        c_idx = col_idx_map[cid]
-                        coerced_fill = coerce_value_for_column_dtype(
-                            value_or_formula, updated_cols[c_idx].dtype
-                        )
-                        edits_by_col[cid] = {pid: coerced_fill for pid in phys_ids}
-                        if cid in new_formulas:
-                            fmap = new_formulas[cid]
-                            for pid in phys_ids:
-                                fmap.pop(pid, None)
-                            if not fmap:
-                                new_formulas.pop(cid, None)
-                    cur_overlay = cur_overlay.with_edits(edits_by_col)
-
-            final_cols, cur_overlay = promote_oversized_columns(
-                columns=tuple(updated_cols),
-                physical_row_count=snapshot.physical_row_count,
-                overlay=cur_overlay,
-                temp_store=self._temp_store,
-                threshold=OVERLAY_PROMOTION_THRESHOLD,
+            result = self._fill_selection_on_snapshot(
+                snapshot=snapshot,
+                row_slice=row_slice,
+                col_ids=col_ids,
+                value_or_formula=value_or_formula,
                 cancel=cancel,
                 progress=progress,
             )
-
-            progress(100, "Auswahl gefüllt.")
-            new_ver = self._alloc_overlay_version()
-            new_snap = replace(
-                snapshot,
-                description="Auswahl füllen",
-                columns=final_cols,
-                overlay_version=new_ver,
-            )
+            if result is None:
+                return snapshot
+            new_snap, cur_overlay, new_formulas = result
             return self._push_snapshot(new_snap, overlay=cur_overlay, formulas=new_formulas)
+
+    def _fill_selection_on_snapshot(
+        self,
+        snapshot: TableSnapshot,
+        row_slice: slice,
+        col_ids: list[str],
+        value_or_formula: str,
+        cancel: CancelToken | None = None,
+        progress: ProgressCallback = noop_progress,
+    ) -> tuple[TableSnapshot, EditOverlay, dict[str, dict[int, str]]] | None:
+        """Core fill_selection implementation returning `(new_snap, overlay, formulas)`."""
+        start, stop, step = row_slice.indices(snapshot.visible_rows)
+        target_vrows = range(start, stop, step)
+        target_count = len(target_vrows)
+        if target_count == 0 or not col_ids:
+            return None
+
+        col_map = {c.col_id: c for c in snapshot.columns}
+        unique_col_ids: list[str] = []
+        seen: set[str] = set()
+        for cid in col_ids:
+            if cid not in col_map:
+                raise KeyError(f"Unknown column id: {cid!r}")
+            if cid not in seen:
+                seen.add(cid)
+                unique_col_ids.append(cid)
+
+        progress(0, "Fülle Auswahl...")
+        cur_overlay = self._get_overlay_for(snapshot)
+        cur_formulas = self._get_formulas_for(snapshot)
+        new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+        row_ids_path = self._active_row_ids_path(snapshot)
+        updated_cols = list(snapshot.columns)
+        col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
+
+        def _selection_mask() -> tuple[
+            tuple[int, int] | None, np.ndarray | None, list[int]
+        ]:
+            if row_ids_path is None and step == 1:
+                return (start, stop), None, []
+            mask = np.zeros(snapshot.physical_row_count, dtype=np.bool_)
+            ins: list[int] = []
+            if step == 1:
+                pos = start
+                while pos < stop:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    take = min(BATCH_SIZE, stop - pos)
+                    chunk_pids = (
+                        read_row_ids_slice(row_ids_path, pos, take, self._temp_store)
+                        if row_ids_path is not None
+                        else list(range(pos, pos + take))
+                    )
+                    for pid in chunk_pids:
+                        if pid >= INSERTED_ROW_BIT:
+                            ins.append(pid)
+                        elif 0 <= pid < snapshot.physical_row_count:
+                            mask[pid] = True
+                    pos += take
+            else:
+                vrow_list = list(target_vrows)
+                for chunk_start in range(0, len(vrow_list), BATCH_SIZE):
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    chunk_pids = self._resolve_visual_rows(
+                        snapshot, vrow_list[chunk_start : chunk_start + BATCH_SIZE]
+                    )
+                    for pid in chunk_pids:
+                        if pid >= INSERTED_ROW_BIT:
+                            ins.append(pid)
+                        elif 0 <= pid < snapshot.physical_row_count:
+                            mask[pid] = True
+            return None, mask, ins
+
+        if isinstance(value_or_formula, str) and value_or_formula.startswith("="):
+            compiler = FormulaCompiler(snapshot, cur_overlay, self._temp_store)
+            base_col_idx = col_idx_map[unique_col_ids[0]]
+            cached_mask: tuple[tuple[int, int] | None, np.ndarray | None, list[int]] | None = (
+                None
+            )
+            cached_vlist: list[int] | None = None
+            cached_pids: Sequence[int] | None = None
+
+            for cid in unique_col_ids:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                c_idx = col_idx_map[cid]
+                col_formula = shift_calc_formula(
+                    value_or_formula, row_delta=0, col_delta=c_idx - base_col_idx
+                )
+                compiled = compiler.try_compile(col_formula, source_row=start)
+                if (
+                    compiled is not None
+                    and snapshot.physical_row_count > 0
+                    and (
+                        target_count + cur_overlay.col_edit_count(cid)
+                        > OVERLAY_PROMOTION_THRESHOLD
+                        or target_count > 10_000
+                    )
+                ):
+                    if cached_mask is None:
+                        cached_mask = _selection_mask()
+                    contig, pmask, ins_pids = cached_mask
+                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                    new_ref, cur_overlay = self._stream_compiled_formula_to_sidecar(
+                        col_ref=updated_cols[c_idx],
+                        snapshot=snapshot,
+                        overlay=cur_overlay,
+                        expr=compiled.expr,
+                        ref_cols=ref_cols,
+                        contiguous_range=contig,
+                        phys_mask=pmask,
+                        cancel=cancel,
+                        progress=progress,
+                    )
+                    updated_cols[c_idx] = new_ref
+                    new_formulas.pop(cid, None)
+                    if ins_pids:
+                        ins_vals = _eval_batch_polars_expr(
+                            compiled.expr, ref_cols, ins_pids, cur_overlay, self._temp_store
+                        )
+                        cur_overlay = cur_overlay.with_edits(
+                            {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                        )
+                    continue
+
+                if cached_vlist is None or cached_pids is None:
+                    cached_vlist = list(target_vrows)
+                    if row_ids_path is None:
+                        cached_pids = list(target_vrows)
+                    elif step == 1:
+                        cached_pids = read_row_ids_slice(
+                            row_ids_path, start, target_count, self._temp_store
+                        )
+                    else:
+                        cached_pids = self._resolve_visual_rows(snapshot, cached_vlist)
+
+                col_fmap = new_formulas.setdefault(cid, {})
+                if compiled is not None:
+                    ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
+                    comp_vals = _eval_batch_polars_expr(
+                        compiled.expr, ref_cols, cached_pids, cur_overlay, self._temp_store
+                    )
+                    cur_overlay = cur_overlay.with_edits(
+                        {cid: dict(zip(cached_pids, comp_vals, strict=True))}
+                    )
+                    for vrow, pid in zip(cached_vlist, cached_pids, strict=True):
+                        col_fmap[pid] = shift_calc_formula(col_formula, vrow - start)
+                else:
+                    col_updates: dict[int, Any] = {}
+                    for idx_r, (vrow, pid) in enumerate(
+                        zip(cached_vlist, cached_pids, strict=True)
+                    ):
+                        if (idx_r & 1023) == 0 and cancel is not None:
+                            cancel.raise_if_cancelled()
+                        delta = vrow - start
+                        col_updates[pid] = evaluate_calc_formula(
+                            col_formula,
+                            snapshot,
+                            cur_overlay,
+                            self._temp_store,
+                            row_shift=delta,
+                        )
+                        if target_count <= 10_000:
+                            col_fmap[pid] = shift_calc_formula(col_formula, delta)
+                    cur_overlay = cur_overlay.with_edits({cid: col_updates})
+        else:
+            # Determine which columns will exceed OVERLAY_PROMOTION_THRESHOLD
+            streaming_col_ids: set[str] = set()
+            for cid in unique_col_ids:
+                if (
+                    snapshot.physical_row_count > 0
+                    and target_count + cur_overlay.col_edit_count(cid)
+                    > OVERLAY_PROMOTION_THRESHOLD
+                ):
+                    streaming_col_ids.add(cid)
+
+            # 1. Handle large (> 100k) columns directly via streaming sidecar (bounded RAM)
+            if streaming_col_ids:
+                contiguous_range, phys_mask, inserted_pids = _selection_mask()
+                for cid in unique_col_ids:
+                    if cid not in streaming_col_ids:
+                        continue
+                    c_idx = col_idx_map[cid]
+                    coerced_fill = coerce_value_for_column_dtype(
+                        value_or_formula, updated_cols[c_idx].dtype
+                    )
+                    new_col_ref, cur_overlay = self._stream_fill_column_to_sidecar(
+                        col_ref=updated_cols[c_idx],
+                        physical_row_count=snapshot.physical_row_count,
+                        overlay=cur_overlay,
+                        fill_value=coerced_fill,
+                        contiguous_range=contiguous_range,
+                        phys_mask=phys_mask,
+                        cancel=cancel,
+                        progress=progress,
+                    )
+                    updated_cols[c_idx] = new_col_ref
+                    new_formulas.pop(cid, None)
+                    if inserted_pids:
+                        cur_overlay = cur_overlay.with_edits(
+                            {cid: {pid: coerced_fill for pid in inserted_pids}}
+                        )
+
+            # 2. Handle small/medium columns in EditOverlay
+            overlay_col_ids = [cid for cid in unique_col_ids if cid not in streaming_col_ids]
+            if overlay_col_ids:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                if row_ids_path is None:
+                    phys_ids = list(target_vrows)
+                elif step == 1:
+                    phys_ids = read_row_ids_slice(
+                        row_ids_path, start, target_count, self._temp_store
+                    )
+                else:
+                    phys_ids = self._resolve_visual_rows(snapshot, list(target_vrows))
+
+                edits_by_col = {}
+                for cid in overlay_col_ids:
+                    c_idx = col_idx_map[cid]
+                    coerced_fill = coerce_value_for_column_dtype(
+                        value_or_formula, updated_cols[c_idx].dtype
+                    )
+                    edits_by_col[cid] = {pid: coerced_fill for pid in phys_ids}
+                    if cid in new_formulas:
+                        fmap = new_formulas[cid]
+                        for pid in phys_ids:
+                            fmap.pop(pid, None)
+                        if not fmap:
+                            new_formulas.pop(cid, None)
+                cur_overlay = cur_overlay.with_edits(edits_by_col)
+
+        final_cols, cur_overlay = promote_oversized_columns(
+            columns=tuple(updated_cols),
+            physical_row_count=snapshot.physical_row_count,
+            overlay=cur_overlay,
+            temp_store=self._temp_store,
+            threshold=OVERLAY_PROMOTION_THRESHOLD,
+            cancel=cancel,
+            progress=progress,
+        )
+
+        progress(100, "Auswahl gefüllt.")
+        new_ver = self._alloc_overlay_version()
+        new_snap = replace(
+            snapshot,
+            description="Auswahl füllen",
+            columns=final_cols,
+            overlay_version=new_ver,
+        )
+        return new_snap, cur_overlay, new_formulas
 
     def _stream_compiled_formula_to_sidecar(
         self,
@@ -1206,279 +1631,347 @@ class CsvEngine:
     ) -> TableSnapshot:
         """Calc-style fill handle operation (constants, numeric series, or vectorized formulas)."""
         with self._lock:
-            snapshot = self.current_snapshot
-            s_start, s_stop, s_step = source_rows.indices(snapshot.visible_rows)
-            t_start, t_stop, t_step = target_rows.indices(snapshot.visible_rows)
+            orig_snapshot = self.current_snapshot
+            s_start, s_stop, s_step = source_rows.indices(orig_snapshot.visible_rows)
             src_vrows = list(range(s_start, s_stop, s_step))
-            tgt_vrows_range = range(t_start, t_stop, t_step)
-            target_count = len(tgt_vrows_range)
-            if not src_vrows or target_count == 0 or not col_ids:
-                return snapshot
+            if not src_vrows or not col_ids:
+                return orig_snapshot
 
-            col_map = {c.col_id: c for c in snapshot.columns}
-            unique_col_ids: list[str] = []
-            seen: set[str] = set()
-            for cid in col_ids:
-                if cid not in col_map:
-                    raise KeyError(f"Unknown column id: {cid!r}")
-                if cid not in seen:
-                    seen.add(cid)
-                    unique_col_ids.append(cid)
+            # Support dragging Auto-Fill past the last data row into phantom rows in 1 Undo step
+            extra_rows = 0
+            if (
+                target_rows.stop is not None
+                and target_rows.stop > orig_snapshot.visible_rows
+                and target_rows.step in (None, 1)
+            ):
+                extra_rows = target_rows.stop - orig_snapshot.visible_rows
 
-            progress(0, "Auto-Fill läuft...")
-            cur_overlay = self._get_overlay_for(snapshot)
-            cur_formulas = self._get_formulas_for(snapshot)
-            new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
-            updated_cols = list(snapshot.columns)
-            col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
-            row_ids_path = self._active_row_ids_path(snapshot)
+            created_row_paths: list[Path] = []
+            if extra_rows > 0:
+                new_base_path, new_view_path, _appended_pids = self._materialize_extra_rows(
+                    orig_snapshot,
+                    extra_rows,
+                    cancel=cancel,
+                    progress=progress,
+                )
+                if (
+                    new_base_path is not orig_snapshot.base_row_ids_path
+                    and new_base_path is not None
+                ):
+                    created_row_paths.append(new_base_path)
+                if (
+                    new_view_path is not orig_snapshot.view_row_ids_path
+                    and new_view_path is not None
+                ):
+                    created_row_paths.append(new_view_path)
+                snapshot = replace(
+                    orig_snapshot,
+                    base_row_ids_path=new_base_path,
+                    total_rows=orig_snapshot.total_rows + extra_rows,
+                    view_row_ids_path=new_view_path,
+                    visible_rows=orig_snapshot.visible_rows + extra_rows,
+                )
+            else:
+                snapshot = orig_snapshot
 
-            src_pids = self._resolve_visual_rows(snapshot, src_vrows)
-            src_col_refs = tuple(col_map[cid] for cid in unique_col_ids)
-            src_data = read_columns_for_physical_ids(
-                src_col_refs, src_pids, self._temp_store, overlay=cur_overlay
-            )
+            try:
+                t_start, t_stop, t_step = target_rows.indices(snapshot.visible_rows)
+                tgt_vrows_range = range(t_start, t_stop, t_step)
+                target_count = len(tgt_vrows_range)
+                if target_count == 0:
+                    for p in created_row_paths:
+                        self._temp_store.remove_file(p)
+                    return orig_snapshot
 
-            # Helper to build contiguous_range or phys_mask for streaming > 10k / > 100k fills
-            def _target_selection_mask() -> tuple[
-                tuple[int, int] | None, np.ndarray | None, list[int]
-            ]:
-                if row_ids_path is None and t_step == 1:
-                    return (t_start, t_stop), None, []
-                mask = np.zeros(snapshot.physical_row_count, dtype=np.bool_)
-                ins: list[int] = []
-                if t_step == 1:
-                    pos = t_start
-                    while pos < t_stop:
-                        if cancel is not None:
-                            cancel.raise_if_cancelled()
-                        take = min(BATCH_SIZE, t_stop - pos)
-                        pids_c = (
-                            read_row_ids_slice(row_ids_path, pos, take, self._temp_store)
-                            if row_ids_path is not None
-                            else list(range(pos, pos + take))
-                        )
-                        for pid in pids_c:
-                            if pid >= INSERTED_ROW_BIT:
-                                ins.append(pid)
-                            elif 0 <= pid < snapshot.physical_row_count:
-                                mask[pid] = True
-                        pos += take
-                else:
-                    vlist = list(tgt_vrows_range)
-                    for off in range(0, len(vlist), BATCH_SIZE):
-                        if cancel is not None:
-                            cancel.raise_if_cancelled()
-                        for pid in self._resolve_visual_rows(
-                            snapshot, vlist[off : off + BATCH_SIZE]
-                        ):
-                            if pid >= INSERTED_ROW_BIT:
-                                ins.append(pid)
-                            elif 0 <= pid < snapshot.physical_row_count:
-                                mask[pid] = True
-                return None, mask, ins
+                col_map = {c.col_id: c for c in snapshot.columns}
+                unique_col_ids: list[str] = []
+                seen: set[str] = set()
+                for cid in col_ids:
+                    if cid not in col_map:
+                        raise KeyError(f"Unknown column id: {cid!r}")
+                    if cid not in seen:
+                        seen.add(cid)
+                        unique_col_ids.append(cid)
 
-            compiler = FormulaCompiler(snapshot, cur_overlay, self._temp_store)
+                progress(0, "Auto-Fill läuft...")
+                cur_overlay = self._get_overlay_for(snapshot)
+                cur_formulas = self._get_formulas_for(snapshot)
+                new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+                updated_cols = list(snapshot.columns)
+                col_idx_map = {c.col_id: idx for idx, c in enumerate(updated_cols)}
+                row_ids_path = self._active_row_ids_path(snapshot)
 
-            for cid in unique_col_ids:
-                if cancel is not None:
-                    cancel.raise_if_cancelled()
-                c_idx = col_idx_map[cid]
-                col_ref = updated_cols[c_idx]
-                src_vals = src_data[cid]
+                src_pids = self._resolve_visual_rows(snapshot, src_vrows)
+                src_col_refs = tuple(col_map[cid] for cid in unique_col_ids)
+                src_data = read_columns_for_physical_ids(
+                    src_col_refs, src_pids, self._temp_store, overlay=cur_overlay
+                )
 
-                # 1. Check if single source cell has a Calc formula
-                src_formula: str | None = None
-                if len(src_vrows) == 1:
-                    src_formula = cur_formulas.get(cid, {}).get(src_pids[0])
-
-                if src_formula is not None:
-                    compiled = compiler.try_compile(src_formula, source_row=src_vrows[0])
-                    if compiled is not None:
-                        ref_cols = tuple(col_map[rcid] for rcid in compiled.referenced_col_ids)
-                        if (
-                            snapshot.physical_row_count > 0
-                            and (
-                                target_count + cur_overlay.col_edit_count(cid)
-                                > OVERLAY_PROMOTION_THRESHOLD
-                                or target_count > 10_000
+                # Helper to build contiguous_range or phys_mask for streaming > 10k / > 100k fills
+                def _target_selection_mask() -> tuple[
+                    tuple[int, int] | None, np.ndarray | None, list[int]
+                ]:
+                    if row_ids_path is None and t_step == 1:
+                        return (t_start, t_stop), None, []
+                    mask = np.zeros(snapshot.physical_row_count, dtype=np.bool_)
+                    ins: list[int] = []
+                    if t_step == 1:
+                        pos = t_start
+                        while pos < t_stop:
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            take = min(BATCH_SIZE, t_stop - pos)
+                            pids_c = (
+                                read_row_ids_slice(row_ids_path, pos, take, self._temp_store)
+                                if row_ids_path is not None
+                                else list(range(pos, pos + take))
                             )
-                        ):
-                            contig, pmask, ins_pids = _target_selection_mask()
-                            new_ref, cur_overlay = self._stream_compiled_formula_to_sidecar(
-                                col_ref=col_ref,
-                                snapshot=snapshot,
-                                overlay=cur_overlay,
-                                expr=compiled.expr,
-                                ref_cols=ref_cols,
-                                contiguous_range=contig,
-                                phys_mask=pmask,
-                                cancel=cancel,
-                                progress=progress,
+                            for pid in pids_c:
+                                if pid >= INSERTED_ROW_BIT:
+                                    ins.append(pid)
+                                elif 0 <= pid < snapshot.physical_row_count:
+                                    mask[pid] = True
+                            pos += take
+                    else:
+                        vlist = list(tgt_vrows_range)
+                        for off in range(0, len(vlist), BATCH_SIZE):
+                            if cancel is not None:
+                                cancel.raise_if_cancelled()
+                            for pid in self._resolve_visual_rows(
+                                snapshot, vlist[off : off + BATCH_SIZE]
+                            ):
+                                if pid >= INSERTED_ROW_BIT:
+                                    ins.append(pid)
+                                elif 0 <= pid < snapshot.physical_row_count:
+                                    mask[pid] = True
+                    return None, mask, ins
+
+                compiler = FormulaCompiler(snapshot, cur_overlay, self._temp_store)
+
+                for cid in unique_col_ids:
+                    if cancel is not None:
+                        cancel.raise_if_cancelled()
+                    c_idx = col_idx_map[cid]
+                    col_ref = updated_cols[c_idx]
+                    src_vals = src_data[cid]
+
+                    # 1. Check if single source cell has a Calc formula
+                    src_formula: str | None = None
+                    if len(src_vrows) == 1:
+                        src_formula = cur_formulas.get(cid, {}).get(src_pids[0])
+
+                    if src_formula is not None:
+                        compiled = compiler.try_compile(src_formula, source_row=src_vrows[0])
+                        if compiled is not None:
+                            ref_cols = tuple(
+                                col_map[rcid] for rcid in compiled.referenced_col_ids
                             )
-                            updated_cols[c_idx] = new_ref
-                            new_formulas.pop(cid, None)
-                            if ins_pids:
-                                ins_vals = _eval_batch_polars_expr(
-                                    compiled.expr, ref_cols, ins_pids, cur_overlay, self._temp_store
+                            if (
+                                snapshot.physical_row_count > 0
+                                and (
+                                    target_count + cur_overlay.col_edit_count(cid)
+                                    > OVERLAY_PROMOTION_THRESHOLD
+                                    or target_count > 10_000
                                 )
-                                cur_overlay = cur_overlay.with_edits(
-                                    {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                            ):
+                                contig, pmask, ins_pids = _target_selection_mask()
+                                new_ref, cur_overlay = self._stream_compiled_formula_to_sidecar(
+                                    col_ref=col_ref,
+                                    snapshot=snapshot,
+                                    overlay=cur_overlay,
+                                    expr=compiled.expr,
+                                    ref_cols=ref_cols,
+                                    contiguous_range=contig,
+                                    phys_mask=pmask,
+                                    cancel=cancel,
+                                    progress=progress,
+                                )
+                                updated_cols[c_idx] = new_ref
+                                new_formulas.pop(cid, None)
+                                if ins_pids:
+                                    ins_vals = _eval_batch_polars_expr(
+                                        compiled.expr,
+                                        ref_cols,
+                                        ins_pids,
+                                        cur_overlay,
+                                        self._temp_store,
+                                    )
+                                    cur_overlay = cur_overlay.with_edits(
+                                        {cid: dict(zip(ins_pids, ins_vals, strict=True))}
+                                    )
+                                continue
+
+                            # Small vectorized formula fill -> EditOverlay + cached shifted formulas
+                            tgt_vlist = list(tgt_vrows_range)
+                            tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
+                            comp_vals = _eval_batch_polars_expr(
+                                compiled.expr,
+                                ref_cols,
+                                tgt_pids,
+                                cur_overlay,
+                                self._temp_store,
+                            )
+                            cur_overlay = cur_overlay.with_edits(
+                                {cid: dict(zip(tgt_pids, comp_vals, strict=True))}
+                            )
+                            col_fmap = new_formulas.setdefault(cid, {})
+                            for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
+                                col_fmap[pid] = shift_calc_formula(
+                                    src_formula, vrow - src_vrows[0]
                                 )
                             continue
 
-                        # Small vectorized formula fill -> EditOverlay + cached shifted formulas
+                        # Non-vectorizable formula fallback: row-by-row batch evaluation
                         tgt_vlist = list(tgt_vrows_range)
                         tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
-                        comp_vals = _eval_batch_polars_expr(
-                            compiled.expr, ref_cols, tgt_pids, cur_overlay, self._temp_store
-                        )
-                        cur_overlay = cur_overlay.with_edits(
-                            {cid: dict(zip(tgt_pids, comp_vals, strict=True))}
-                        )
+                        col_updates: dict[int, Any] = {}
                         col_fmap = new_formulas.setdefault(cid, {})
-                        for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
-                            col_fmap[pid] = shift_calc_formula(src_formula, vrow - src_vrows[0])
+                        for idx_r, (vrow, pid) in enumerate(
+                            zip(tgt_vlist, tgt_pids, strict=True)
+                        ):
+                            if (idx_r & 1023) == 0 and cancel is not None:
+                                cancel.raise_if_cancelled()
+                            delta = vrow - src_vrows[0]
+                            col_updates[pid] = evaluate_calc_formula(
+                                src_formula,
+                                snapshot,
+                                cur_overlay,
+                                self._temp_store,
+                                row_shift=delta,
+                            )
+                            if target_count <= 10_000:
+                                col_fmap[pid] = shift_calc_formula(src_formula, delta)
+                            else:
+                                col_fmap.pop(pid, None)
+                        cur_overlay = cur_overlay.with_edits({cid: col_updates})
                         continue
 
-                    # Non-vectorizable formula fallback: row-by-row batch evaluation
-                    tgt_vlist = list(tgt_vrows_range)
-                    tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
-                    col_updates: dict[int, Any] = {}
-                    col_fmap = new_formulas.setdefault(cid, {})
-                    for idx_r, (vrow, pid) in enumerate(zip(tgt_vlist, tgt_pids, strict=True)):
-                        if (idx_r & 1023) == 0 and cancel is not None:
-                            cancel.raise_if_cancelled()
-                        delta = vrow - src_vrows[0]
-                        col_updates[pid] = evaluate_calc_formula(
-                            src_formula, snapshot, cur_overlay, self._temp_store, row_shift=delta
-                        )
-                        if target_count <= 10_000:
-                            col_fmap[pid] = shift_calc_formula(src_formula, delta)
-                        else:
-                            col_fmap.pop(pid, None)
-                    cur_overlay = cur_overlay.with_edits({cid: col_updates})
-                    continue
+                    # 2. Check for linear numeric series (len(src_vals) >= 2)
+                    linear_series: tuple[float, float, bool] | None = None
+                    if len(src_vals) >= 2:
+                        parsed_nums = [_try_parse_float(v) for v in src_vals]
+                        if all(x is not None for x in parsed_nums):
+                            nums = [float(x) for x in parsed_nums if x is not None]
+                            step_val = nums[1] - nums[0]
+                            if all(
+                                math.isclose(
+                                    nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-9
+                                )
+                                for i in range(2, len(nums))
+                            ):
+                                all_ints = (
+                                    all(x.is_integer() for x in nums) and step_val.is_integer()
+                                )
+                                linear_series = (nums[0], step_val, all_ints)
 
-                # 2. Check for linear numeric series (len(src_vals) >= 2)
-                linear_series: tuple[float, float, bool] | None = None
-                if len(src_vals) >= 2:
-                    parsed_nums = [_try_parse_float(v) for v in src_vals]
-                    if all(x is not None for x in parsed_nums):
-                        nums = [float(x) for x in parsed_nums if x is not None]
-                        step_val = nums[1] - nums[0]
-                        if all(
-                            math.isclose(
-                                nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-9
+                    if linear_series is not None:
+                        base_num, step_val, all_ints = linear_series
+                        tgt_vlist = list(tgt_vrows_range)
+                        tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
+                        col_updates = {}
+                        fmap_existing = new_formulas.get(cid)
+                        for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
+                            val_f = base_num + (vrow - src_vrows[0]) * step_val
+                            col_updates[pid] = int(round(val_f)) if all_ints else val_f
+                            if fmap_existing is not None:
+                                fmap_existing.pop(pid, None)
+                        if fmap_existing is not None and not fmap_existing:
+                            new_formulas.pop(cid, None)
+                        cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                        continue
+
+                    # 3. Constant or cyclic pattern fill
+                    if (
+                        len(src_vals) == 1
+                        and snapshot.physical_row_count > 0
+                        and target_count + cur_overlay.col_edit_count(cid)
+                        > OVERLAY_PROMOTION_THRESHOLD
+                    ):
+                        contig, pmask, ins_pids = _target_selection_mask()
+                        new_ref, cur_overlay = self._stream_fill_column_to_sidecar(
+                            col_ref=col_ref,
+                            physical_row_count=snapshot.physical_row_count,
+                            overlay=cur_overlay,
+                            fill_value=src_vals[0],
+                            contiguous_range=contig,
+                            phys_mask=pmask,
+                            cancel=cancel,
+                            progress=progress,
+                        )
+                        updated_cols[c_idx] = new_ref
+                        new_formulas.pop(cid, None)
+                        if ins_pids:
+                            cur_overlay = cur_overlay.with_edits(
+                                {cid: {pid: src_vals[0] for pid in ins_pids}}
                             )
-                            for i in range(2, len(nums))
-                        ):
-                            all_ints = all(x.is_integer() for x in nums) and step_val.is_integer()
-                            linear_series = (nums[0], step_val, all_ints)
+                        continue
 
-                if linear_series is not None:
-                    base_num, step_val, all_ints = linear_series
                     tgt_vlist = list(tgt_vrows_range)
                     tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
-                    col_updates = {}
-                    fmap_existing = new_formulas.get(cid)
-                    for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
-                        val_f = base_num + (vrow - src_vrows[0]) * step_val
-                        col_updates[pid] = int(round(val_f)) if all_ints else val_f
-                        if fmap_existing is not None:
+                    pat_len = len(src_vals)
+                    col_updates = {
+                        pid: src_vals[(vrow - src_vrows[0]) % pat_len]
+                        for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True)
+                    }
+                    if cid in new_formulas:
+                        fmap_existing = new_formulas[cid]
+                        for pid in tgt_pids:
                             fmap_existing.pop(pid, None)
-                    if fmap_existing is not None and not fmap_existing:
-                        new_formulas.pop(cid, None)
+                        if not fmap_existing:
+                            new_formulas.pop(cid, None)
                     cur_overlay = cur_overlay.with_edits({cid: col_updates})
-                    continue
 
-                # 3. Constant or cyclic pattern fill
-                if (
-                    len(src_vals) == 1
-                    and snapshot.physical_row_count > 0
-                    and target_count + cur_overlay.col_edit_count(cid) > OVERLAY_PROMOTION_THRESHOLD
-                ):
-                    contig, pmask, ins_pids = _target_selection_mask()
-                    new_ref, cur_overlay = self._stream_fill_column_to_sidecar(
-                        col_ref=col_ref,
-                        physical_row_count=snapshot.physical_row_count,
-                        overlay=cur_overlay,
-                        fill_value=src_vals[0],
-                        contiguous_range=contig,
-                        phys_mask=pmask,
-                        cancel=cancel,
-                        progress=progress,
-                    )
-                    updated_cols[c_idx] = new_ref
-                    new_formulas.pop(cid, None)
-                    if ins_pids:
-                        cur_overlay = cur_overlay.with_edits(
-                            {cid: {pid: src_vals[0] for pid in ins_pids}}
-                        )
-                    continue
+                final_cols, cur_overlay = promote_oversized_columns(
+                    columns=tuple(updated_cols),
+                    physical_row_count=snapshot.physical_row_count,
+                    overlay=cur_overlay,
+                    temp_store=self._temp_store,
+                    threshold=OVERLAY_PROMOTION_THRESHOLD,
+                    cancel=cancel,
+                    progress=progress,
+                )
 
-                tgt_vlist = list(tgt_vrows_range)
-                tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
-                pat_len = len(src_vals)
-                col_updates = {
-                    pid: src_vals[(vrow - src_vrows[0]) % pat_len]
-                    for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True)
-                }
-                if cid in new_formulas:
-                    fmap_existing = new_formulas[cid]
-                    for pid in tgt_pids:
-                        fmap_existing.pop(pid, None)
-                    if not fmap_existing:
-                        new_formulas.pop(cid, None)
-                cur_overlay = cur_overlay.with_edits({cid: col_updates})
+                col_names = [col_map[cid].name for cid in unique_col_ids]
+                src_formula_map = (
+                    {
+                        col_map[cid].name: cur_formulas.get(cid, {}).get(src_pids[0])
+                        for cid in unique_col_ids
+                        if cur_formulas.get(cid, {}).get(src_pids[0]) is not None
+                    }
+                    if len(src_vrows) == 1
+                    else {}
+                )
+                step = RecipeStep(
+                    kind="auto_fill",
+                    params={
+                        "cols": col_names,
+                        "source_start": s_start,
+                        "source_stop": s_stop,
+                        "source_step": s_step,
+                        "target_start": t_start,
+                        "target_stop": t_stop,
+                        "target_step": t_step,
+                        "fill_to_end": bool(t_stop == snapshot.visible_rows and t_step == 1),
+                        "source_formulas": src_formula_map,
+                    },
+                    label=f"Auto-Fill ({', '.join(col_names[:3])})",
+                )
 
-            final_cols, cur_overlay = promote_oversized_columns(
-                columns=tuple(updated_cols),
-                physical_row_count=snapshot.physical_row_count,
-                overlay=cur_overlay,
-                temp_store=self._temp_store,
-                threshold=OVERLAY_PROMOTION_THRESHOLD,
-                cancel=cancel,
-                progress=progress,
-            )
-
-            col_names = [col_map[cid].name for cid in unique_col_ids]
-            src_formula_map = (
-                {
-                    col_map[cid].name: cur_formulas.get(cid, {}).get(src_pids[0])
-                    for cid in unique_col_ids
-                    if cur_formulas.get(cid, {}).get(src_pids[0]) is not None
-                }
-                if len(src_vrows) == 1
-                else {}
-            )
-            step = RecipeStep(
-                kind="auto_fill",
-                params={
-                    "cols": col_names,
-                    "source_start": s_start,
-                    "source_stop": s_stop,
-                    "source_step": s_step,
-                    "target_start": t_start,
-                    "target_stop": t_stop,
-                    "target_step": t_step,
-                    "fill_to_end": bool(t_stop == snapshot.visible_rows and t_step == 1),
-                    "source_formulas": src_formula_map,
-                },
-                label=f"Auto-Fill ({', '.join(col_names[:3])})",
-            )
-
-            progress(100, "Auto-Fill abgeschlossen.")
-            new_ver = self._alloc_overlay_version()
-            new_snap = replace(
-                snapshot,
-                description="Auto-Fill",
-                columns=final_cols,
-                overlay_version=new_ver,
-            )
-            return self._push_snapshot(
-                new_snap, overlay=cur_overlay, formulas=new_formulas, recipe_steps=[step]
-            )
+                progress(100, "Auto-Fill abgeschlossen.")
+                new_ver = self._alloc_overlay_version()
+                new_snap = replace(
+                    snapshot,
+                    description="Auto-Fill",
+                    columns=final_cols,
+                    overlay_version=new_ver,
+                )
+                return self._push_snapshot(
+                    new_snap, overlay=cur_overlay, formulas=new_formulas, recipe_steps=[step]
+                )
+            except BaseException:
+                for p in created_row_paths:
+                    self._temp_store.remove_file(p)
+                raise
 
     def paste_tsv_block(
         self,
@@ -1491,7 +1984,7 @@ class CsvEngine:
         """Parse RFC-4180 TSV clipboard data (Calc/Excel compatible) and write into the grid."""
         with self._lock:
             snapshot = self.current_snapshot
-            if not tsv_text or not snapshot.columns:
+            if not tsv_text:
                 return snapshot
 
             reader = csv.reader(io.StringIO(tsv_text, newline=""), delimiter="\t", quotechar='"')
@@ -1504,127 +1997,115 @@ class CsvEngine:
             if not parsed_rows:
                 return snapshot
 
+            max_width = max((len(r) for r in parsed_rows), default=0)
+            if max_width <= 0:
+                return snapshot
+
             start_r = max(0, start_row)
             start_c = max(0, start_col_idx)
-            num_cols = len(snapshot.columns)
-            if start_c >= num_cols:
-                return snapshot
+            needed_cols = max(len(snapshot.columns), start_c + max_width)
+            cols, col_steps = self._materialize_extra_columns(snapshot, needed_cols)
 
             progress(5, f"Füge {len(parsed_rows):,} Zeile(n) ein...")
 
             # Auto-grow table if paste extends past the current visible_rows
             needed_end = start_r + len(parsed_rows)
             extra_rows = max(0, needed_end - snapshot.visible_rows)
-            new_base_path = snapshot.base_row_ids_path
-            new_view_path = snapshot.view_row_ids_path
-            new_total_rows = snapshot.total_rows
-            new_visible_rows = snapshot.visible_rows
-            appended_pids: list[int] = []
-
-            if extra_rows > 0:
-                new_ids = np.arange(
-                    self._next_inserted_row_idx,
-                    self._next_inserted_row_idx + extra_rows,
-                    dtype=np.uint32,
-                ) | np.uint32(INSERTED_ROW_BIT)
-                self._next_inserted_row_idx += extra_rows
-                appended_pids = [int(x) for x in new_ids.tolist()]
-
-                if snapshot.view_row_ids_path is None:
-                    new_base_path = self._insert_into_row_ids(
-                        snapshot.base_row_ids_path,
-                        snapshot.total_rows,
-                        snapshot.total_rows,
-                        new_ids,
-                        cancel=cancel,
-                    )
-                else:
-                    new_view_path = self._insert_into_row_ids(
-                        snapshot.view_row_ids_path,
-                        snapshot.visible_rows,
-                        snapshot.visible_rows,
-                        new_ids,
-                        cancel=cancel,
-                    )
-                    new_base_path = self._insert_into_row_ids(
-                        snapshot.base_row_ids_path,
-                        snapshot.total_rows,
-                        snapshot.total_rows,
-                        new_ids,
-                        cancel=cancel,
-                    )
-                new_total_rows += extra_rows
-                new_visible_rows += extra_rows
-
-            # Resolve physical IDs for the existing portion of the target range
-            existing_end = min(needed_end, snapshot.visible_rows)
-            existing_count = max(0, existing_end - start_r)
-            if existing_count > 0:
-                row_ids_path = self._active_row_ids_path(snapshot)
-                if row_ids_path is None:
-                    existing_pids = list(range(start_r, start_r + existing_count))
-                else:
-                    existing_pids = read_row_ids_slice(
-                        row_ids_path, start_r, existing_count, self._temp_store
-                    )
-            else:
-                existing_pids = []
-
-            # If start_r > snapshot.visible_rows, the gap rows are also in appended_pids
-            gap_before_start = max(0, start_r - snapshot.visible_rows)
-            target_pids = existing_pids + appended_pids[gap_before_start:]
-
-            edits_by_col: dict[str, dict[int, Any]] = {}
-            total_paste_rows = len(parsed_rows)
-            for row_offset, row_vals in enumerate(parsed_rows):
-                if (row_offset & 4095) == 0:
-                    if cancel is not None:
-                        cancel.raise_if_cancelled()
-                    pct = 10 + int((row_offset * 70) // max(total_paste_rows, 1))
-                    progress(pct, f"Füge ein ({row_offset:,} / {total_paste_rows:,} Zeilen)...")
-                pid = target_pids[row_offset]
-                max_c = min(len(row_vals), num_cols - start_c)
-                for col_offset in range(max_c):
-                    col_obj = snapshot.columns[start_c + col_offset]
-                    cid = col_obj.col_id
-                    coerced_v = coerce_value_for_column_dtype(row_vals[col_offset], col_obj.dtype)
-                    col_dict = edits_by_col.get(cid)
-                    if col_dict is None:
-                        edits_by_col[cid] = {pid: coerced_v}
-                    else:
-                        col_dict[pid] = coerced_v
-
-            cur_overlay = self._get_overlay_for(snapshot)
-            cur_formulas = self._get_formulas_for(snapshot)
-            cleaned_formulas = self._drop_formulas_for_edits(cur_formulas, edits_by_col)
-            new_overlay = cur_overlay.with_edits(edits_by_col)
-            new_cols, new_overlay = promote_oversized_columns(
-                columns=snapshot.columns,
-                physical_row_count=snapshot.physical_row_count,
-                overlay=new_overlay,
-                temp_store=self._temp_store,
-                threshold=OVERLAY_PROMOTION_THRESHOLD,
+            created_row_paths: list[Path] = []
+            new_base_path, new_view_path, appended_pids = self._materialize_extra_rows(
+                snapshot,
+                extra_rows,
                 cancel=cancel,
                 progress=progress,
             )
+            if new_base_path is not snapshot.base_row_ids_path and new_base_path is not None:
+                created_row_paths.append(new_base_path)
+            if new_view_path is not snapshot.view_row_ids_path and new_view_path is not None:
+                created_row_paths.append(new_view_path)
 
-            progress(100, f"{total_paste_rows:,} Zeile(n) eingefügt.")
-            new_ver = self._alloc_overlay_version()
-            new_snap = replace(
-                snapshot,
-                description="Einfügen (TSV)",
-                columns=new_cols,
-                base_row_ids_path=new_base_path,
-                total_rows=new_total_rows,
-                view_row_ids_path=new_view_path,
-                visible_rows=new_visible_rows,
-                overlay_version=new_ver,
-            )
-            return self._push_snapshot(
-                new_snap,
-                overlay=new_overlay,
-                formulas=cleaned_formulas if cleaned_formulas is not None else cur_formulas,
-            )
+            try:
+                new_total_rows = snapshot.total_rows + extra_rows
+                new_visible_rows = snapshot.visible_rows + extra_rows
+
+                # Resolve physical IDs for the existing portion of the target range
+                existing_end = min(needed_end, snapshot.visible_rows)
+                existing_count = max(0, existing_end - start_r)
+                if existing_count > 0:
+                    row_ids_path = self._active_row_ids_path(snapshot)
+                    if row_ids_path is None:
+                        existing_pids = list(range(start_r, start_r + existing_count))
+                    else:
+                        existing_pids = read_row_ids_slice(
+                            row_ids_path, start_r, existing_count, self._temp_store
+                        )
+                else:
+                    existing_pids = []
+
+                # If start_r > snapshot.visible_rows, the gap rows are also in appended_pids
+                gap_before_start = max(0, start_r - snapshot.visible_rows)
+                target_pids = existing_pids + appended_pids[gap_before_start:]
+
+                edits_by_col: dict[str, dict[int, Any]] = {}
+                total_paste_rows = len(parsed_rows)
+                num_cols = len(cols)
+                for row_offset, row_vals in enumerate(parsed_rows):
+                    if (row_offset & 4095) == 0:
+                        if cancel is not None:
+                            cancel.raise_if_cancelled()
+                        pct = 10 + int((row_offset * 70) // max(total_paste_rows, 1))
+                        progress(
+                            pct, f"Füge ein ({row_offset:,} / {total_paste_rows:,} Zeilen)..."
+                        )
+                    pid = target_pids[row_offset]
+                    max_c = min(len(row_vals), num_cols - start_c)
+                    for col_offset in range(max_c):
+                        col_obj = cols[start_c + col_offset]
+                        cid = col_obj.col_id
+                        coerced_v = coerce_value_for_column_dtype(
+                            row_vals[col_offset], col_obj.dtype
+                        )
+                        col_dict = edits_by_col.get(cid)
+                        if col_dict is None:
+                            edits_by_col[cid] = {pid: coerced_v}
+                        else:
+                            col_dict[pid] = coerced_v
+
+                cur_overlay = self._get_overlay_for(snapshot)
+                cur_formulas = self._get_formulas_for(snapshot)
+                cleaned_formulas = self._drop_formulas_for_edits(cur_formulas, edits_by_col)
+                new_overlay = cur_overlay.with_edits(edits_by_col)
+                new_cols, new_overlay = promote_oversized_columns(
+                    columns=tuple(cols),
+                    physical_row_count=snapshot.physical_row_count,
+                    overlay=new_overlay,
+                    temp_store=self._temp_store,
+                    threshold=OVERLAY_PROMOTION_THRESHOLD,
+                    cancel=cancel,
+                    progress=progress,
+                )
+
+                progress(100, f"{total_paste_rows:,} Zeile(n) eingefügt.")
+                new_ver = self._alloc_overlay_version()
+                new_snap = replace(
+                    snapshot,
+                    description="Einfügen (TSV)",
+                    columns=new_cols,
+                    base_row_ids_path=new_base_path,
+                    total_rows=new_total_rows,
+                    view_row_ids_path=new_view_path,
+                    visible_rows=new_visible_rows,
+                    overlay_version=new_ver,
+                )
+                return self._push_snapshot(
+                    new_snap,
+                    overlay=new_overlay,
+                    formulas=cleaned_formulas if cleaned_formulas is not None else cur_formulas,
+                    recipe_steps=col_steps,
+                )
+            except BaseException:
+                for p in created_row_paths:
+                    self._temp_store.remove_file(p)
+                raise
 
     def insert_rows(self, visual_row: int, count: int = 1) -> TableSnapshot:
         """Insert empty rows at visual_row using synthetic row IDs without rewriting IPC files."""
@@ -2020,6 +2501,7 @@ class CsvEngine:
                 ipc_path=src_col.ipc_path,
                 physical_name=src_col.physical_name,
                 dtype=src_col.dtype,
+                is_date=src_col.is_date,
             )
 
             cols = list(snapshot.columns)

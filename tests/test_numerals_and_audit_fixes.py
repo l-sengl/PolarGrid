@@ -607,7 +607,7 @@ def test_autofilter_has_more_not_in_set_and_table_view_hidden_frozen_fixes(
     win.show()
     try:
         win.load_csv_config(CsvImportConfig(path=csv_file, delimiter=";", all_as_text=True))
-        qtbot.waitUntil(lambda: win.table_model.rowCount() == 60, timeout=5000)
+        qtbot.waitUntil(lambda: win.table_model.data_row_count == 60, timeout=5000)
 
         view = win.table_view
         # Hide column 2 ('c'), insert at index 0 -> 'c' moves to index 3 and stays hidden!

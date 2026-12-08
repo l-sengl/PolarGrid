@@ -27,6 +27,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
+    QBrush,
     QColor,
     QFont,
     QKeyEvent,
@@ -34,6 +35,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPaintEvent,
+    QPalette,
     QPen,
     QResizeEvent,
     QShowEvent,
@@ -196,11 +198,25 @@ class _FilterableHeaderView(QHeaderView):
         opt.orientation = Qt.Orientation.Horizontal
         opt.textAlignment = self.defaultAlignment()
 
+        is_phantom = (
+            isinstance(model, VirtualCsvTableModel) and model.is_phantom_col(logical_index)
+        )
+
         if model is not None:
             raw_text = model.headerData(
                 logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
             )
             opt.text = "" if raw_text is None else str(raw_text)
+            fg_data = model.headerData(
+                logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.ForegroundRole
+            )
+            if isinstance(fg_data, QBrush):
+                opt.palette.setBrush(QPalette.ColorRole.ButtonText, fg_data)
+                opt.palette.setBrush(QPalette.ColorRole.WindowText, fg_data)
+            elif isinstance(fg_data, QColor):
+                fg_brush = QBrush(fg_data)
+                opt.palette.setBrush(QPalette.ColorRole.ButtonText, fg_brush)
+                opt.palette.setBrush(QPalette.ColorRole.WindowText, fg_brush)
             font_data = model.headerData(
                 logical_index, Qt.Orientation.Horizontal, Qt.ItemDataRole.FontRole
             )
@@ -249,7 +265,7 @@ class _FilterableHeaderView(QHeaderView):
         self.style().drawControl(QStyle.ControlElement.CE_Header, opt, painter, self)
         painter.restore()
 
-        if rect.width() < 28:
+        if is_phantom or rect.width() < 28:
             return
 
         is_filtered = (
@@ -273,7 +289,9 @@ class _FilterableHeaderView(QHeaderView):
             sec = self.logicalIndexAt(pos)
             self._press_pos = pos
             self._press_section = sec
-            if sec >= 0:
+            model = self.model()
+            is_phantom = isinstance(model, VirtualCsvTableModel) and model.is_phantom_col(sec)
+            if sec >= 0 and not is_phantom:
                 sec_rect = QRect(
                     self.sectionViewportPosition(sec),
                     0,
@@ -599,6 +617,45 @@ class SpreadsheetTableView(QTableView):
         model = self.model()
         return model if isinstance(model, VirtualCsvTableModel) else None
 
+    def _data_row_count(self) -> int:
+        vmodel = self._get_virtual_model()
+        if vmodel is not None:
+            return vmodel.data_row_count
+        model = self.model()
+        return model.rowCount() if model is not None else 0
+
+    def _data_col_count(self) -> int:
+        vmodel = self._get_virtual_model()
+        if vmodel is not None:
+            return vmodel.data_col_count
+        model = self.model()
+        return model.columnCount() if model is not None else 0
+
+    def _is_phantom_row(self, row_idx: int) -> bool:
+        vmodel = self._get_virtual_model()
+        return vmodel is not None and vmodel.is_phantom_row(row_idx)
+
+    def _is_phantom_col(self, col_idx: int) -> bool:
+        vmodel = self._get_virtual_model()
+        return vmodel is not None and vmodel.is_phantom_col(col_idx)
+
+    def selectAll(self) -> None:  # noqa: N802
+        """Select the entire real CSV table (`Ctrl+A`), excluding trailing phantom rows/cols."""
+        vmodel = self._get_virtual_model()
+        sel_model = self.selectionModel()
+        if vmodel is None or sel_model is None:
+            super().selectAll()
+            return
+        data_rows = vmodel.data_row_count
+        data_cols = vmodel.data_col_count
+        if data_rows <= 0 or data_cols <= 0:
+            sel_model.clearSelection()
+            return
+        sel_model.select(
+            QItemSelection(vmodel.index(0, 0), vmodel.index(data_rows - 1, data_cols - 1)),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect,
+        )
+
     def setModel(self, model: Any) -> None:  # noqa: N802
         super().setModel(model)
         self._frozen_view.setModel(model)
@@ -663,7 +720,9 @@ class SpreadsheetTableView(QTableView):
         bounds = self._selection_bounds()
         if model is None or bounds is None:
             return QRect()
-        _top, bottom, _left, right = bounds
+        top, bottom, left, right = bounds
+        if top >= self._data_row_count() or left >= self._data_col_count():
+            return QRect()
         if right >= self._frozen_column_count:
             return QRect()
         br_index = model.index(bottom, right)
@@ -686,7 +745,9 @@ class SpreadsheetTableView(QTableView):
         bounds = self._selection_bounds()
         if model is None or bounds is None:
             return QRect()
-        _top, bottom, _left, right = bounds
+        top, bottom, left, right = bounds
+        if top >= self._data_row_count() or left >= self._data_col_count():
+            return QRect()
         if (
             self._frozen_column_count > 0
             and self._frozen_view.isVisible()
@@ -820,7 +881,7 @@ class SpreadsheetTableView(QTableView):
 
         snap = model.snapshot
         s_top, s_bot, s_left, s_right = bounds
-        if s_bot >= snap.visible_rows - 1:
+        if s_bot >= snap.visible_rows - 1 or s_left >= len(snap.columns):
             return False
 
         # Determine fill target row using adjacent column (left first, then right)
@@ -896,10 +957,9 @@ class SpreadsheetTableView(QTableView):
     # ------------------------------------------------------------------
 
     def freeze_columns(self, count: int) -> None:
-        """Freeze the first `count` columns on the left using the overlay view."""
-        model = self.model()
-        col_count = model.columnCount() if model is not None else 0
-        clamped = max(0, min(count, col_count))
+        """Freeze the first `count` real data columns on the left using the overlay view."""
+        data_cols = self._data_col_count()
+        clamped = max(0, min(count, data_cols))
         self._frozen_column_count = clamped
         self._sync_frozen_columns()
 
@@ -910,7 +970,7 @@ class SpreadsheetTableView(QTableView):
     def hide_column(self, col_idx: int) -> None:
         """Hide column `col_idx` in both main and frozen views (tracked stably by `col_id`)."""
         model = self.model()
-        if model is None or not (0 <= col_idx < model.columnCount()):
+        if model is None or not (0 <= col_idx < self._data_col_count()):
             return
         vmodel = self._get_virtual_model()
         if vmodel is not None:
@@ -935,8 +995,7 @@ class SpreadsheetTableView(QTableView):
         self._sync_frozen_columns()
 
     def _on_model_structure_changed(self, *_args: Any) -> None:
-        model = self.model()
-        col_count = model.columnCount() if model is not None else 0
+        data_cols = self._data_col_count()
         vmodel = self._get_virtual_model()
         if vmodel is not None and vmodel.snapshot is not None:
             if self._hidden_col_ids:
@@ -948,9 +1007,9 @@ class SpreadsheetTableView(QTableView):
             else:
                 self._hidden_columns.clear()
         else:
-            self._hidden_columns = {c for c in self._hidden_columns if 0 <= c < col_count}
-        if self._frozen_column_count > col_count:
-            self._frozen_column_count = col_count
+            self._hidden_columns = {c for c in self._hidden_columns if 0 <= c < data_cols}
+        if self._frozen_column_count > data_cols:
+            self._frozen_column_count = data_cols
         self._sync_frozen_columns()
 
     def _sync_frozen_columns(self) -> None:
@@ -1139,7 +1198,52 @@ class SpreadsheetTableView(QTableView):
         snap = model.snapshot
         n_rows = snap.visible_rows
         n_cols = len(snap.columns)
+        total_rows = model.rowCount()
+        total_cols = model.columnCount()
         if n_rows <= 0 or n_cols <= 0:
+            return start_row, start_col
+
+        # Handle Ctrl+Arrow starting inside trailing phantom rows or phantom columns safely
+        if start_col >= n_cols:
+            if dc < 0:
+                visible_cols = [c for c in range(n_cols) if not self.isColumnHidden(c)]
+                if not visible_cols:
+                    return start_row, start_col
+                if start_row < n_rows:
+                    vis_col_ids = [snap.columns[c].col_id for c in visible_cols]
+                    row_data = engine.fetch_page(start_row, 1, col_ids=vis_col_ids)
+                    for c_idx, cid in reversed(list(zip(visible_cols, vis_col_ids, strict=True))):
+                        vals = row_data.get(cid)
+                        if vals and self._is_cell_filled(vals[0]):
+                            return start_row, c_idx
+                return start_row, visible_cols[0]
+            if dc > 0:
+                return start_row, max(start_col, total_cols - 1)
+            if dr < 0:
+                return 0, start_col
+            if dr > 0:
+                return max(start_row, total_rows - 1), start_col
+            return start_row, start_col
+
+        if start_row >= n_rows:
+            if dr < 0:
+                col_id = snap.columns[start_col].col_id
+                chunk_len = min(4_096, n_rows)
+                chunk_start = n_rows - chunk_len
+                vals = engine.fetch_page(chunk_start, chunk_len, [col_id])[col_id]
+                for idx in range(len(vals) - 1, -1, -1):
+                    if self._is_cell_filled(vals[idx]):
+                        return chunk_start + idx, start_col
+                return 0, start_col
+            if dr > 0:
+                return max(start_row, total_rows - 1), start_col
+            if dc < 0:
+                first_col = next(
+                    (c for c in range(total_cols) if not self.isColumnHidden(c)), 0
+                )
+                return start_row, first_col
+            if dc > 0:
+                return start_row, max(start_col, total_cols - 1)
             return start_row, start_col
 
         # Horizontal jump (Ctrl+Left / Ctrl+Right) across visible columns
@@ -1418,9 +1522,10 @@ class SpreadsheetTableView(QTableView):
                     event.accept()
                     return
 
-                # Alt+Down: Open AutoFilter for current column
+                # Alt+Down: Open AutoFilter for current column (only for real data columns)
                 if has_alt and not has_ctrl and key == Qt.Key.Key_Down:
-                    self.filter_requested.emit(cur_col)
+                    if not self._is_phantom_col(cur_col):
+                        self.filter_requested.emit(cur_col)
                     event.accept()
                     return
 
@@ -1473,16 +1578,19 @@ class SpreadsheetTableView(QTableView):
                     return
 
                 if key == Qt.Key.Key_End:
-                    target_row = (model.rowCount() - 1) if has_ctrl else cur_row
-                    last_col = next(
-                        (
-                            c
-                            for c in range(model.columnCount() - 1, -1, -1)
-                            if not self.isColumnHidden(c)
-                        ),
-                        model.columnCount() - 1,
-                    )
-                    self._navigate_to_cell(target_row, last_col, extend_selection=has_shift)
+                    data_rows = self._data_row_count()
+                    data_cols = self._data_col_count()
+                    if data_rows > 0 and data_cols > 0:
+                        target_row = (data_rows - 1) if has_ctrl else cur_row
+                        last_col = next(
+                            (
+                                c
+                                for c in range(data_cols - 1, -1, -1)
+                                if not self.isColumnHidden(c)
+                            ),
+                            data_cols - 1,
+                        )
+                        self._navigate_to_cell(target_row, last_col, extend_selection=has_shift)
                     event.accept()
                     return
 
@@ -1530,12 +1638,20 @@ class SpreadsheetTableView(QTableView):
         if not ranges:
             return [], []
         snap = model.snapshot
-        row_spans = [(r.top(), r.bottom()) for r in ranges]
+        if snap.visible_rows <= 0 or not snap.columns:
+            return [], []
+        row_spans: list[tuple[int, int]] = []
         col_indices: set[int] = set()
         for r in ranges:
+            t = max(0, r.top())
+            b = min(snap.visible_rows - 1, r.bottom())
+            if t <= b:
+                row_spans.append((t, b))
             for c in range(r.left(), r.right() + 1):
                 if 0 <= c < len(snap.columns) and not self.isColumnHidden(c):
                     col_indices.add(c)
+        if not row_spans or not col_indices:
+            return [], []
         col_ids = [snap.columns[c].col_id for c in sorted(col_indices)]
         return _merge_row_slices(row_spans), col_ids
 
@@ -1577,40 +1693,88 @@ class SpreadsheetTableView(QTableView):
             return
 
         snap = model.snapshot
+        is_clearing = value == ""
+        has_phantom = any(
+            r.bottom() >= snap.visible_rows or r.right() >= len(snap.columns) for r in ranges
+        )
+
         # Fast path: single rectangular selection -> engine.fill_selection (>100k streaming!)
         if len(ranges) == 1:
             r = ranges[0]
-            col_ids = [
-                snap.columns[c].col_id
-                for c in range(r.left(), r.right() + 1)
-                if 0 <= c < len(snap.columns) and not self.isColumnHidden(c)
-            ]
-            if not col_ids:
+            if is_clearing or not has_phantom:
+                top = max(0, r.top())
+                bottom = min(snap.visible_rows - 1, r.bottom())
+                if bottom < top:
+                    return
+                col_ids = [
+                    snap.columns[c].col_id
+                    for c in range(max(0, r.left()), min(len(snap.columns), r.right() + 1))
+                    if not self.isColumnHidden(c)
+                ]
+                if not col_ids:
+                    return
+                row_slice = slice(top, bottom + 1)
+                est_cells = (bottom - top + 1) * len(col_ids)
+                self._execute_engine_op(
+                    title="Auswahl füllen",
+                    message=f"Fülle {est_cells:,} Zellen...",
+                    estimated_cells=est_cells,
+                    fn=lambda cancel, progress: engine.fill_selection(
+                        row_slice, col_ids, value, cancel=cancel, progress=progress
+                    ),
+                )
                 return
-            row_slice = slice(r.top(), r.bottom() + 1)
-            est_cells = (r.bottom() - r.top() + 1) * len(col_ids)
+
+            # Non-empty rectangular fill extending into phantom rows/columns
+            if not model.phantom_enabled:
+                return
+            col_indices = [
+                c
+                for c in range(max(0, r.left()), min(model.columnCount(), r.right() + 1))
+                if not self.isColumnHidden(c)
+            ]
+            if not col_indices:
+                return
+            row_slice = slice(max(0, r.top()), min(model.rowCount(), r.bottom() + 1))
+            est_cells = (row_slice.stop - row_slice.start) * len(col_indices)
             self._execute_engine_op(
                 title="Auswahl füllen",
                 message=f"Fülle {est_cells:,} Zellen...",
                 estimated_cells=est_cells,
-                fn=lambda cancel, progress: engine.fill_selection(
-                    row_slice, col_ids, value, cancel=cancel, progress=progress
+                fn=lambda cancel, progress: engine.materialize_and_fill_selection(
+                    row_slice, col_indices, value, cancel=cancel, progress=progress
                 ),
             )
             return
 
-        # Disjoint multi-range selection: collect edits into a single set_cells Undo step
-        edits: list[tuple[int, str, Any]] = []
-        for r in ranges:
-            for c in range(r.left(), r.right() + 1):
-                if not (0 <= c < len(snap.columns)) or self.isColumnHidden(c):
-                    continue
-                cid = snap.columns[c].col_id
-                for row in range(r.top(), r.bottom() + 1):
-                    edits.append((row, cid, value))
-        if not edits:
+        # Disjoint multi-range selection
+        if is_clearing or not has_phantom:
+            edits: list[tuple[int, str, Any]] = []
+            for r in ranges:
+                for c in range(max(0, r.left()), min(len(snap.columns), r.right() + 1)):
+                    if self.isColumnHidden(c):
+                        continue
+                    cid = snap.columns[c].col_id
+                    for row in range(max(0, r.top()), min(snap.visible_rows, r.bottom() + 1)):
+                        edits.append((row, cid, value))
+            if not edits:
+                return
+            new_snap = engine.set_cells(edits, description="Auswahl füllen")
+            self._apply_snapshot_to_model(new_snap)
             return
-        new_snap = engine.set_cells(edits, description="Auswahl füllen")
+
+        if not model.phantom_enabled:
+            return
+        mat_edits: list[tuple[int, int, Any]] = []
+        for r in ranges:
+            for c in range(max(0, r.left()), min(model.columnCount(), r.right() + 1)):
+                if self.isColumnHidden(c):
+                    continue
+                for row in range(max(0, r.top()), min(model.rowCount(), r.bottom() + 1)):
+                    mat_edits.append((row, c, value))
+        if not mat_edits:
+            return
+        new_snap = engine.materialize_and_set_cells(mat_edits, description="Auswahl füllen")
         self._apply_snapshot_to_model(new_snap)
 
     # ------------------------------------------------------------------
@@ -1807,42 +1971,58 @@ class SpreadsheetTableView(QTableView):
         """Build the column header `_SmartActionMenu` and its action callbacks."""
         menu = _SmartActionMenu(self)
         callbacks: dict[QAction, Callable[[], None]] = {}
+        is_phantom = self._is_phantom_col(col_idx)
 
         act_filter = menu.addAction("Spalte filtern...")
+        act_filter.setEnabled(not is_phantom)
         callbacks[act_filter] = lambda: self.filter_requested.emit(col_idx)
         act_sort_asc = menu.addAction("Aufsteigend sortieren (A→Z)")
+        act_sort_asc.setEnabled(not is_phantom)
         callbacks[act_sort_asc] = lambda: self.sort_direction_requested.emit(col_idx, False)
         act_sort_desc = menu.addAction("Absteigend sortieren (Z→A)")
+        act_sort_desc.setEnabled(not is_phantom)
         callbacks[act_sort_desc] = lambda: self.sort_direction_requested.emit(col_idx, True)
         act_mojibake = menu.addAction("Encoding / Mojibake reparieren...")
+        act_mojibake.setEnabled(not is_phantom)
         callbacks[act_mojibake] = lambda: self.mojibake_requested.emit(col_idx)
         act_col_type = menu.addAction("Spaltentyp ändern (Text / Zahl)...")
+        act_col_type.setEnabled(not is_phantom)
         callbacks[act_col_type] = lambda: self.column_type_requested.emit(col_idx)
         act_date_fmt = menu.addAction("Datumsformat umstellen... (Strg+1)")
+        act_date_fmt.setEnabled(not is_phantom)
         callbacks[act_date_fmt] = lambda: self.date_format_requested.emit(col_idx)
         menu.addSeparator()
 
-        self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
-        menu.addSeparator()
+        if not is_phantom:
+            self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
+            menu.addSeparator()
 
         act_rename = menu.addAction("Spalte umbenennen...")
+        act_rename.setEnabled(not is_phantom)
         callbacks[act_rename] = lambda: self.rename_column_interactive(col_idx)
         act_insert_left = menu.addAction("Spalte links einfügen...")
+        act_insert_left.setEnabled(not is_phantom)
         callbacks[act_insert_left] = lambda: self.insert_column_interactive(col_idx)
         act_insert_right = menu.addAction("Spalte rechts einfügen...")
+        act_insert_right.setEnabled(not is_phantom)
         callbacks[act_insert_right] = lambda: self.insert_column_interactive(col_idx + 1)
         menu.addSeparator()
 
         act_clear = menu.addAction("Inhalt löschen")
+        act_clear.setEnabled(not is_phantom)
         callbacks[act_clear] = self.clear_selection
-        self._add_delete_cell_submenu(menu, callbacks, fallback_col=col_idx)
+        if not is_phantom:
+            self._add_delete_cell_submenu(menu, callbacks, fallback_col=col_idx)
         act_del_row = menu.addAction("Zeile löschen")
+        act_del_row.setEnabled(not is_phantom)
         callbacks[act_del_row] = self.delete_selected_rows
         act_delete = menu.addAction("Spalte löschen")
+        act_delete.setEnabled(not is_phantom)
         callbacks[act_delete] = lambda: self.delete_column_at(col_idx)
         menu.addSeparator()
 
         act_hide = menu.addAction("Spalte ausblenden")
+        act_hide.setEnabled(not is_phantom)
         callbacks[act_hide] = lambda: self.hide_column(col_idx)
         act_show_all = menu.addAction("Alle Spalten einblenden")
         act_show_all.setEnabled(bool(self._hidden_columns))
@@ -1850,6 +2030,7 @@ class SpreadsheetTableView(QTableView):
         menu.addSeparator()
 
         act_freeze = menu.addAction("Spalten bis hierher fixieren")
+        act_freeze.setEnabled(not is_phantom)
         callbacks[act_freeze] = lambda: self.freeze_columns(col_idx + 1)
         act_unfreeze = menu.addAction("Fixierung aufheben")
         act_unfreeze.setEnabled(self._frozen_column_count > 0)
@@ -1863,26 +2044,36 @@ class SpreadsheetTableView(QTableView):
         """Build the table-cell `_SmartActionMenu` and its action callbacks."""
         menu = _SmartActionMenu(self)
         callbacks: dict[QAction, Callable[[], None]] = {}
+        is_phantom_col = self._is_phantom_col(col_idx)
+        is_phantom_row = self._is_phantom_row(row_idx)
+        is_phantom_cell = is_phantom_col or is_phantom_row
 
         act_copy = menu.addAction("Kopieren\tStrg+C")
+        act_copy.setEnabled(not is_phantom_cell)
         callbacks[act_copy] = self.copy_selection
         act_cut = menu.addAction("Ausschneiden\tStrg+X")
+        act_cut.setEnabled(not is_phantom_cell)
         callbacks[act_cut] = self.cut_selection
         act_paste = menu.addAction("Einfügen\tStrg+V")
         callbacks[act_paste] = self.paste_from_clipboard
         menu.addSeparator()
 
-        self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
-        menu.addSeparator()
+        if not is_phantom_col:
+            self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
+            menu.addSeparator()
 
         act_clear = menu.addAction("Inhalt löschen\tEntf")
+        act_clear.setEnabled(not is_phantom_cell)
         callbacks[act_clear] = self.clear_selection
-        self._add_delete_cell_submenu(
-            menu, callbacks, fallback_row=row_idx, fallback_col=col_idx
-        )
+        if not is_phantom_cell:
+            self._add_delete_cell_submenu(
+                menu, callbacks, fallback_row=row_idx, fallback_col=col_idx
+            )
         act_del_row = menu.addAction("Zeile löschen")
+        act_del_row.setEnabled(not is_phantom_row)
         callbacks[act_del_row] = lambda: self.delete_selected_rows(fallback_row=row_idx)
         act_del_col = menu.addAction("Spalte löschen")
+        act_del_col.setEnabled(not is_phantom_col)
         callbacks[act_del_col] = lambda: self.delete_column_at(col_idx)
 
         return menu, callbacks
@@ -2043,6 +2234,9 @@ class SpreadsheetTableView(QTableView):
         else:
             return
 
+        if top >= snap.visible_rows or left >= len(snap.columns):
+            return
+
         top = max(0, min(top, snap.visible_rows - 1))
         bottom = max(top, min(bottom, snap.visible_rows - 1))
         col_ids = [
@@ -2122,6 +2316,28 @@ class SpreadsheetTableView(QTableView):
         snap = engine.delete_columns([col_id])
         self._apply_snapshot_to_model(snap)
 
+    def _build_row_header_menu(
+        self, row_idx: int
+    ) -> tuple[QMenu, dict[QAction, Callable[[], None]]]:
+        """Build the vertical row-header context menu (disabling actions on phantom rows)."""
+        is_phantom = self._is_phantom_row(row_idx)
+        menu = QMenu(self)
+        callbacks: dict[QAction, Callable[[], None]] = {}
+
+        act_insert_above = menu.addAction("Zeilen oberhalb einfügen...")
+        act_insert_above.setEnabled(not is_phantom)
+        callbacks[act_insert_above] = lambda: self.insert_rows_interactive(row_idx)
+
+        act_insert_below = menu.addAction("Zeilen unterhalb einfügen...")
+        act_insert_below.setEnabled(not is_phantom)
+        callbacks[act_insert_below] = lambda: self.insert_rows_interactive(row_idx + 1)
+
+        menu.addSeparator()
+        act_delete = menu.addAction("Ausgewählte Zeilen löschen")
+        act_delete.setEnabled(not is_phantom)
+        callbacks[act_delete] = lambda: self.delete_selected_rows(fallback_row=row_idx)
+        return menu, callbacks
+
     def _on_row_header_context_menu(self, pos: QPoint) -> None:
         model = self._get_virtual_model()
         if model is None or model.snapshot is None:
@@ -2130,21 +2346,10 @@ class SpreadsheetTableView(QTableView):
         if row_idx < 0:
             return
 
-        menu = QMenu(self)
-        act_insert_above = menu.addAction("Zeilen oberhalb einfügen...")
-        act_insert_below = menu.addAction("Zeilen unterhalb einfügen...")
-        menu.addSeparator()
-        act_delete = menu.addAction("Ausgewählte Zeilen löschen")
-
+        menu, callbacks = self._build_row_header_menu(row_idx)
         chosen = menu.exec(self.verticalHeader().mapToGlobal(pos))
-        if chosen is None:
-            return
-        if chosen is act_insert_above:
-            self.insert_rows_interactive(row_idx)
-        elif chosen is act_insert_below:
-            self.insert_rows_interactive(row_idx + 1)
-        elif chosen is act_delete:
-            self.delete_selected_rows(fallback_row=row_idx)
+        if chosen is not None and chosen in callbacks:
+            callbacks[chosen]()
 
     def insert_rows_interactive(self, at_row: int) -> None:
         engine = self._get_engine()
@@ -2171,7 +2376,12 @@ class SpreadsheetTableView(QTableView):
         ranges = self._selected_ranges()
         if not ranges:
             return
-        row_slices = _merge_row_slices([(r.top(), r.bottom()) for r in ranges])
+        row_spans = [
+            (max(0, r.top()), min(model.snapshot.visible_rows - 1, r.bottom()))
+            for r in ranges
+            if r.top() < model.snapshot.visible_rows
+        ]
+        row_slices = _merge_row_slices(row_spans)
         if not row_slices:
             return
         at_row = row_slices[0].start
@@ -2206,9 +2416,11 @@ class SpreadsheetTableView(QTableView):
         col_ids = [snap.columns[c].col_id for c in sorted(col_indices)]
 
         if bottom > top:
+            if top >= snap.visible_rows:
+                return
             src_slice = slice(top, top + 1)
             tgt_slice = slice(top + 1, bottom + 1)
-        elif top > 0:
+        elif top > 0 and top <= snap.visible_rows:
             src_slice = slice(top - 1, top)
             tgt_slice = slice(top, top + 1)
         else:
@@ -2240,6 +2452,9 @@ class SpreadsheetTableView(QTableView):
         snap = model.snapshot
         top = min(r.top() for r in ranges)
         bottom = max(r.bottom() for r in ranges)
+        if top >= snap.visible_rows:
+            return
+        bottom = min(bottom, snap.visible_rows - 1)
         vis_cols = sorted(
             {
                 c
@@ -2326,9 +2541,14 @@ class SpreadsheetTableView(QTableView):
         if engine is None or model is None or model.snapshot is None:
             return
 
+        snap = model.snapshot
         ranges = self._selected_ranges()
-        row_spans = [(r.top(), r.bottom()) for r in ranges]
-        if fallback_row is not None:
+        row_spans = [
+            (max(0, r.top()), min(snap.visible_rows - 1, r.bottom()))
+            for r in ranges
+            if r.top() < snap.visible_rows
+        ]
+        if fallback_row is not None and 0 <= fallback_row < snap.visible_rows:
             in_selection = any(s <= fallback_row <= e for s, e in row_spans)
             if not in_selection:
                 row_spans = [(fallback_row, fallback_row)]

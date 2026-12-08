@@ -601,7 +601,7 @@ def test_calc_shortcuts_rows_fill_autofilter_goto_and_alt_enter(
         sel.setCurrentIndex(model.index(1, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
         qtbot.keyClick(view, Qt.Key.Key_Plus, ctrl)
         _wait_for_page0(qtbot, model)
-        assert model.rowCount() == 6
+        assert model.data_row_count == 6
 
         # 4. Ctrl+- (Delete selected rows 1..2 -> back to 4 rows)
         sel.select(
@@ -611,7 +611,7 @@ def test_calc_shortcuts_rows_fill_autofilter_goto_and_alt_enter(
         sel.setCurrentIndex(model.index(1, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
         qtbot.keyClick(view, Qt.Key.Key_Minus, ctrl)
         _wait_for_page0(qtbot, model)
-        assert model.rowCount() == 4
+        assert model.data_row_count == 4
 
         # 5. Alt+Down emits filter_requested for current column
         filter_cols: list[int] = []

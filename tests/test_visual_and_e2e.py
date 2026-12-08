@@ -219,7 +219,7 @@ def test_main_thread_stays_responsive_during_async_ops(
         # 1. Async CSV load
         win.load_csv_config(CsvImportConfig(path=csv_path, delimiter=";", all_as_text=True))
         qtbot.waitUntil(
-            lambda: win._model.snapshot is not None and win._model.rowCount() == 40_000,
+            lambda: win._model.snapshot is not None and win._model.data_row_count == 40_000,
             timeout=15_000,
         )
 
@@ -228,7 +228,7 @@ def test_main_thread_stays_responsive_during_async_ops(
             filters=[FilterCondition(col_id="c2", op="equals", value="CAT_1")],
             sorts=[SortSpec(col_id="c0", descending=True)],
         )
-        qtbot.waitUntil(lambda: win._model.rowCount() == 8_000, timeout=15_000)
+        qtbot.waitUntil(lambda: win._model.data_row_count == 8_000, timeout=15_000)
 
         # 3. Async export
         out_path = tmp_path / "watchdog_export.csv"
@@ -265,7 +265,7 @@ def test_main_window_end_to_end_load_mojibake_export_title_and_undo(
         # 1. Load via MainWindow async slot
         win.load_csv_config(CsvImportConfig(path=src_csv, delimiter=";", all_as_text=True))
         qtbot.waitUntil(
-            lambda: win._model.snapshot is not None and win._model.rowCount() == 3,
+            lambda: win._model.snapshot is not None and win._model.data_row_count == 3,
             timeout=10_000,
         )
         assert win.windowTitle() == "quatschtest.csv — CSV Editor"

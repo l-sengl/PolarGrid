@@ -366,8 +366,10 @@ def test_virtual_table_model_headers_async_fetch_and_lru_eviction(
         assert model.headerData(0, Qt.Orientation.Horizontal) == "A: first"
         assert model.headerData(1, Qt.Orientation.Horizontal) == "B: second"
         assert model.headerData(0, Qt.Orientation.Vertical) == "1"
-        assert model.rowCount() == 200
-        assert model.columnCount() == 2
+        assert model.data_row_count == 200
+        assert model.data_col_count == 2
+        assert model.rowCount() == 210
+        assert model.columnCount() == 12
 
         # Wait for page 0 async fetch triggered by set_snapshot
         qtbot.waitUntil(lambda: model.data(model.index(0, 0)) == "r0", timeout=3000)

@@ -292,7 +292,8 @@ def test_import_wizard_column_type_ui_and_date_format_dialog(
         qtbot.addWidget(wiz)
         wiz.set_column_type(1, "date_mdy")
         cfg = wiz.get_config()
-        assert cfg.column_types == {1: "date_mdy"}
+        assert cfg.all_as_text is False
+        assert cfg.column_types == {0: "text", 1: "date_mdy"}
         assert wiz.preview_table.item(0, 1).text() == "2026-04-05"
         wiz.close()
 
