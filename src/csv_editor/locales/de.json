@@ -51,7 +51,7 @@
       "none_disabled": "Keins (deaktiviert)"
     },
     "eol": {
-      "auto": "Auto",
+      "auto": "Alle Zeilenenden",
       "crlf": "CRLF (\\r\\n)",
       "lf": "LF (\\n)",
       "cr": "CR (\\r)",

@@ -1870,3 +1870,60 @@ Aufgabe – Implementiere Phase 28 (Mehrsprachigkeit DE / EN mit erzwungenem Neu
 
 4. Schreibe Tests (`tests/test_i18n.py`) für Key-/Platzhalter-Parität zwischen `de.json` und `en.json`, automatische Spracherkennung, `t()`-Fallback, englisches Rendering von `MainWindow` & Dialogen sowie den Neustart-/Abbruch-Workflow (gemockter Relaunch); führe `pytest` und `ruff check` aus, bis alles grün ist.
 ```
+
+---
+
+### Phase 29 (Performance-Tuning, ~0,5–1 Tag): 10M-Zeilen-Fast-Import (LF/CRLF-Routing, Eco-Polars-Streaming & C-Fallback)
+
+* **Motivation & Ausgangslage:**
+  * Benchmarks mit einer realen 10-Mio-Zeilen-CSV (~840 MB, UTF-8, LF) haben gezeigt:
+    * `sniff_csv()` erkennt korrekt `line_terminator="\n"` bzw. `"\r\n"`, damit der Export das originale Zeilenende beibehält.
+    * `_can_use_polars_fast_import()` in `src/csv_editor/engine/importer.py` lehnt jedoch aktuell alles mit `cfg.line_terminator != "auto"` ab, und Gang-2 routet `line_terminator != "auto"` direkt in die reine Python-Zeichen-für-Zeichen-State-Machine (`iter_csv_rows_explicit_eol`).
+    * Ergebnis: **167 s** statt **~1,0 s** (Faktor ~170× verschenkt), und im **Eco-Modus** ist Polars Gang-1 zusätzlich pauschal deaktiviert.
+  * Im Import-Assistenten existieren bereits die 4 Zeilenende-Optionen (`CRLF (\r\n)`, `LF (\n)`, `CR (\r)` und `auto` = jedes Zeilenende beendet eine Zeile, außer `\r\n` als Paar, analog zu LibreOffice). Die UI-Bezeichnung und das Engine-Routing sollen so geschärft werden, dass Standard-Dateien (`\r\n`, `\n`) immer den schnellsten Pfad nutzen und der langsame Sonderfall nur dann greift, wenn er wirklich benötigt wird.
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Klare Zeilenende-Semantik im Import-Assistenten & Gang-1-Freigabe (`importer.py`, `import_wizard.py`, `locales/*.json`):**
+     * **UI-Bezeichnungen klären:**
+       * `CRLF (\r\n)` — Windows / Excel
+       * `LF (\n)` — Linux / macOS
+       * `CR (\r)` — Classic Mac
+       * `Alle Zeilenenden` (`"auto"`) — jedes Zeilenende (`\r\n` als Paar, `\n`, `\r`) beendet eine Zeile (wie LibreOffice, für gemischte Dateien aus verschiedenen Quellen).
+     * **`_can_use_polars_fast_import()` erweitern:**
+       * Zulassen für `cfg.line_terminator in ("auto", "\n", "\r\n")` (Polars behandelt `\n` und `\r\n` nativ in Rust).
+       * Schneller 64-KB-Prefix-Guard bleibt erhalten: lehnt NUL-Bytes, loses `\r` (Classic Mac CR) sowie ungültiges UTF-8 ab. Bei explizitem `"\r\n"` zusätzlich prüfen, ob außerhalb von Quotes ein einzelnes `\n` ohne `\r` vorkommt — nur in diesem extremen Sonderfall wird auf den strikten EOL-Parser zurückgefallen.
+       * Ergebnis: Standard-UTF-8-Dateien mit LF oder CRLF laden im Auto-/Turbo-Modus in **~1 s** für 10M Zeilen.
+  2. **Eco-Modus mit Polars-Streaming (`low_memory=True` + sofortiger LZ4-Spill):**
+     * In `importer.py` den pauschalen Ausschluss `if memory_mode == "eco": return False` durch einen speicherschonenden Polars-Streaming-Pfad (`pl.scan_csv(..., low_memory=True)` + `collect_batches(chunk_size=65_536, lazy=True)`) ersetzen.
+     * Da `TempStore` im Eco-Modus jeden 65k-Batch sofort LZ4-komprimiert auf Disk spillt, bleibt RSS strikt unter dem harten Limit (`< 750 MB`), während der Import um mehr als das 10–30-fache beschleunigt wird.
+     * Automatisches Fallback auf Gang-2 bei `PolarsError` oder knappem freiem RAM bleibt unverändert erhalten.
+  3. **Gang-2-Beschleunigung (C-`csv.reader` statt Python-Zeichen-Loop):**
+     * Im Gang-2-Fallback (z. B. für CP1252 / Latin-1 / kaputtes UTF-8 mit `\ufffd`) für `cfg.line_terminator in ("auto", "\n", "\r\n")` — sofern kein loses `\r` bzw. kein striktes ungequotetes `\n`-in-CRLF vorliegt — den schnellen C-implementierten `csv.reader` statt der reinen Python-State-Machine `iter_csv_rows_explicit_eol` nutzen.
+     * `iter_csv_rows_explicit_eol` bleibt exklusiv für echte Sonderfälle (Classic Mac `\r`, gemischte Dateien mit losem `\r`, oder striktes `\r\n` mit ungequotetem `\n` innerhalb von Zellen).
+
+* **Akzeptanzkriterien:**
+  1. Keine Änderungen an öffentlichen Signaturen in `types.py` oder `csv_engine.py`; alle bestehenden Sniffer-, Importer- und Jagged-Row-Tests bleiben 100 % grün.
+  2. Standard-UTF-8-CSVs mit `line_terminator="\n"` oder `"\r\n"` (wie vom Sniffer geliefert) nutzen Gang-1 Polars Turbo (`"Datei geöffnet (Turbo): ..."`).
+  3. Sonderfälle (Classic Mac `\r`, gemischte EOLs mit losem `\r`, striktes `\r\n` mit eingebettetem ungequotetem `\n`, CP1252/Latin-1, kaputte Quotes) werden exakt und verlustfrei über C-`csv.reader` bzw. `iter_csv_rows_explicit_eol` eingelesen.
+  4. Eco-Modus mit Polars-Streaming hält beim 1M-Zeilen-Test das `< 750 MB`-RSS-Limit ein und ist signifikant schneller als bisher.
+  5. Alle bestehenden und neuen `pytest`-Tests sowie `ruff check .` laufen vollständig grün.
+
+#### Copy-Paste-Prompt für Phase 29 (10M-Zeilen-Fast-Import & Eco-Streaming)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 29: „10M-Zeilen-Fast-Import“) sowie `src/csv_editor/engine/importer.py`, `src/csv_editor/engine/sniffer.py` und `src/csv_editor/ui/dialogs/import_wizard.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um!
+
+Aufgabe – Implementiere Phase 29 (Fast-Import EOL-Routing, Eco-Polars-Streaming & C-Fallback):
+
+1. Import-Assistent UI-Klarstellung (`locales/de.json`, `locales/en.json`):
+   - Schärfe die Bezeichnung der `"auto"`-Zeilenende-Option zu „Alle Zeilenenden (LibreOffice-Modus)“ / „Any line ending (LibreOffice mode)“ (jedes `\r\n` als Paar, `\n` oder `\r` beendet eine Zeile) und halte `CRLF (\r\n)`, `LF (\n)` und `CR (\r)` klar abgegrenzt.
+
+2. Gang-1 Polars Fast-Import für `\n`, `\r\n` und `"auto"` + Eco-Streaming (`src/csv_editor/engine/importer.py`):
+   - Erlaube `_can_use_polars_fast_import()` für `cfg.line_terminator in ("auto", "\n", "\r\n")` (bei explizitem `"\r\n"` inkl. schnellem 64-KB-Prefix-Check auf einsame ungequotete `\n`).
+   - Aktiviere Polars Gang-1 auch für `memory_mode == "eco"` mit `low_memory=True` in `pl.scan_csv(...)` (sofortiges LZ4-Disk-Spilling durch `TempStore`), verifiziert gegen das `< 750 MB`-RSS-Limit in `tests/test_memory_and_scale.py`.
+
+3. Gang-2 C-`csv.reader`-Fast-Path (`src/csv_editor/engine/importer.py`):
+   - Nutze im Gang-2-Fallback (z. B. CP1252 / fehlerhaftes UTF-8) den C-`csv.reader` auch für `"\n"` und `"\r\n"`, sofern kein strikter Sonderfall (loses `\r` oder ungequotetes `\n` in CRLF) vorliegt; verwende `iter_csv_rows_explicit_eol` nur noch für echte Sonderfälle.
+
+4. Schreibe Tests für alle EOL-Pfade (LF/CRLF -> Gang-1 Turbo, striktes CRLF mit ungequotetem `\n` -> Fallback, Classic Mac `\r` -> Fallback, CP1252 LF/CRLF -> C-`csv.reader`, Eco-Modus RSS-Check) und führe `pytest` sowie `ruff check .` aus, bis alles grün ist.
+```

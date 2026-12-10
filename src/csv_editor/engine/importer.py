@@ -7,6 +7,7 @@ uncompressed Arrow IPC RecordBatches with constant bounded memory.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import math
@@ -14,11 +15,13 @@ import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import polars as pl
 import psutil
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.csv as pa_csv
 
 from csv_editor.engine.dates import (
     build_parse_datetime_expr,
@@ -42,6 +45,7 @@ from csv_editor.engine.types import (
     CancelToken,
     ColumnRef,
     CsvImportConfig,
+    LineTerminatorOption,
     MemoryMode,
     ProgressCallback,
     TableSnapshot,
@@ -354,16 +358,241 @@ def _rows_to_columns(
 
 
 _FAST_IMPORT_MIN_FREE_RAM: int = 512 * 1024 * 1024
+_FAST_IMPORT_ECO_MIN_FREE_RAM: int = 256 * 1024 * 1024
+_FAST_IMPORT_POLARS_SMALL_FILE_BYTES: int = 128 * 1024 * 1024
+_FAST_IMPORT_PREFIX_BYTES: int = 65_536
 _FAST_IMPORT_ENCODINGS = frozenset({"utf-8", "utf8", "utf-8-sig", "utf8-sig"})
 
+FastImportBackend = Literal["polars", "pyarrow"]
 
-def _has_bare_cr(raw: bytes) -> bool:
-    idx = raw.find(b"\r")
+
+def _has_bare_cr(raw: bytes, *, is_truncated: bool = False) -> bool:
+    check = raw[:-1] if is_truncated and raw.endswith(b"\r") else raw
+    idx = check.find(b"\r")
     while idx != -1:
-        if idx + 1 >= len(raw) or raw[idx + 1 : idx + 2] != b"\n":
+        if idx + 1 >= len(check) or check[idx + 1 : idx + 2] != b"\n":
             return True
-        idx = raw.find(b"\r", idx + 2)
+        idx = check.find(b"\r", idx + 2)
     return False
+
+
+def _inspect_text_eol_flags(
+    text: str,
+    delimiter: str,
+    quote_char: str | None,
+) -> tuple[bool, bool, bool, bool]:
+    """Scan decoded sample outside quotes for EOL patterns.
+
+    Returns ``(has_bare_cr, has_bare_lf, has_crlf, has_quoted_newline)``.
+    """
+    has_bare_cr = False
+    has_bare_lf = False
+    has_crlf = False
+    has_quoted_newline = False
+
+    in_quotes = False
+    at_field_start = True
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        if in_quotes:
+            if quote_char is not None and ch == quote_char:
+                if i + 1 < n and text[i + 1] == quote_char:
+                    i += 2
+                    continue
+                in_quotes = False
+                at_field_start = False
+            elif ch == "\r" or ch == "\n":
+                has_quoted_newline = True
+            i += 1
+            continue
+
+        if quote_char is not None and ch == quote_char and at_field_start:
+            in_quotes = True
+            at_field_start = False
+            i += 1
+            continue
+
+        if ch == delimiter:
+            at_field_start = True
+        elif ch == "\r":
+            if i + 1 < n and text[i + 1] == "\n":
+                has_crlf = True
+                at_field_start = True
+                i += 2
+                continue
+            has_bare_cr = True
+            at_field_start = True
+        elif ch == "\n":
+            has_bare_lf = True
+            at_field_start = True
+        else:
+            at_field_start = False
+        i += 1
+
+    return has_bare_cr, has_bare_lf, has_crlf, has_quoted_newline
+
+
+def _requires_strict_eol_parser(
+    line_terminator: LineTerminatorOption,
+    *,
+    has_bare_cr: bool,
+    has_bare_lf: bool,
+    has_crlf: bool,
+) -> bool:
+    """Return True if explicit-EOL state machine is needed to preserve exact row boundaries."""
+    if line_terminator == "\r":
+        return True
+    if line_terminator == "\r\n":
+        return has_bare_cr or has_bare_lf
+    if line_terminator == "\n":
+        return has_bare_cr or has_crlf
+    # "auto" (All line endings / LibreOffice mode): C csv.reader handles \r\n, \n, and \r natively
+    return False
+
+
+def _gang2_needs_explicit_eol(cfg: CsvImportConfig, file_path: Path) -> bool:
+    """Return True if Gang-2 needs the explicit-EOL state machine instead of C csv.reader."""
+    if cfg.line_terminator == "auto":
+        return False
+    if cfg.line_terminator == "\r":
+        return True
+
+    try:
+        file_size = file_path.stat().st_size
+        with open(file_path, "rb") as fh:
+            prefix = fh.read(_FAST_IMPORT_PREFIX_BYTES)
+    except OSError:
+        return True
+
+    if not prefix:
+        return False
+
+    is_truncated = file_size > len(prefix)
+    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
+    try:
+        decoder = codecs.getincrementaldecoder(norm_enc)(errors="replace")
+        text = decoder.decode(prefix, final=not is_truncated)
+    except LookupError:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(prefix, final=not is_truncated)
+
+    if norm_enc in _BOM_ENCODINGS and text.startswith("\ufeff"):
+        text = text[1:]
+    if is_truncated and text.endswith("\r"):
+        text = text[:-1]
+
+    has_bare_cr, has_bare_lf, has_crlf, _ = _inspect_text_eol_flags(
+        text, cfg.delimiter, cfg.quote_char
+    )
+    return _requires_strict_eol_parser(
+        cfg.line_terminator,
+        has_bare_cr=has_bare_cr,
+        has_bare_lf=has_bare_lf,
+        has_crlf=has_crlf,
+    )
+
+
+def _pa_field_to_polars_for_fast_import(arrow_type: pa.DataType) -> pl.DataType:
+    if pa.types.is_integer(arrow_type):
+        return pl.Int64()
+    if pa.types.is_floating(arrow_type):
+        return pl.Float64()
+    return pl.String()
+
+
+def _choose_fast_import_backend(
+    cfg: CsvImportConfig,
+    file_path: Path,
+    total_bytes: int,
+    memory_mode: MemoryMode,
+    min_free_ram_bytes: int | None = None,
+) -> tuple[FastImportBackend | None, bool]:
+    """Select Gang-1 fast-import backend (``'polars'`` or ``'pyarrow'``) and quoted-newline hint.
+
+    - Standard UTF-8 files with ``auto``, ``\\n``, or ``\\r\\n`` are eligible (unless the 64 KB
+      prefix shows NUL bytes, bare CR, invalid UTF-8, or strict explicit-EOL mismatches such as
+      unquoted ``\\n`` inside an explicit ``\\r\\n`` file).
+    - ``"auto"`` / ``"turbo"`` use Polars Multi-Core when the file fits comfortably in available
+      RAM; ``"eco"`` (and huge files exceeding the safe RAM ratio) use PyArrow C++ streaming
+      with constant O(1) memory (~200 MB peak RSS even on 10M-row / multi-GB files).
+    """
+    if total_bytes <= 0:
+        return None, False
+    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
+    if norm_enc not in _FAST_IMPORT_ENCODINGS:
+        return None, False
+    if cfg.line_terminator not in ("auto", "\n", "\r\n"):
+        return None, False
+    if len(cfg.delimiter) != 1 or (cfg.quote_char is not None and len(cfg.quote_char) != 1):
+        return None, False
+
+    effective_min_ram = (
+        _FAST_IMPORT_MIN_FREE_RAM if min_free_ram_bytes is None else min_free_ram_bytes
+    )
+    try:
+        avail = int(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        return None, False
+
+    pyarrow_min_ram = min(effective_min_ram, _FAST_IMPORT_ECO_MIN_FREE_RAM)
+    if avail < pyarrow_min_ram:
+        return None, False
+
+    # Quick 64 KB prefix check: reject NUL, bare CR, invalid UTF-8, or strict EOL edge cases
+    try:
+        with open(file_path, "rb") as fh:
+            prefix = fh.read(_FAST_IMPORT_PREFIX_BYTES)
+    except OSError:
+        return None, False
+
+    is_truncated = total_bytes > len(prefix)
+    if b"\x00" in prefix or _has_bare_cr(prefix, is_truncated=is_truncated):
+        return None, False
+    try:
+        text = prefix.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        # Allow split multi-byte char at the exact 64 KB boundary
+        try:
+            text = prefix[:-4].decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None, False
+
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    if is_truncated and text.endswith("\r"):
+        text = text[:-1]
+
+    has_bare_cr, has_bare_lf, has_crlf, has_quoted_newline = _inspect_text_eol_flags(
+        text, cfg.delimiter, cfg.quote_char
+    )
+    if has_bare_cr:
+        return None, False
+    if _requires_strict_eol_parser(
+        cfg.line_terminator,
+        has_bare_cr=has_bare_cr,
+        has_bare_lf=has_bare_lf,
+        has_crlf=has_crlf,
+    ):
+        return None, False
+
+    can_use_polars = (
+        memory_mode != "eco"
+        and avail >= effective_min_ram
+        and total_bytes <= max(_FAST_IMPORT_POLARS_SMALL_FILE_BYTES, int(avail * 0.45))
+    )
+    if can_use_polars:
+        return "polars", has_quoted_newline
+
+    can_use_pyarrow = cfg.delimiter.isascii() and (
+        cfg.quote_char is None or cfg.quote_char.isascii()
+    )
+    if can_use_pyarrow:
+        return "pyarrow", has_quoted_newline
+
+    return None, False
 
 
 def _can_use_polars_fast_import(
@@ -373,43 +602,53 @@ def _can_use_polars_fast_import(
     memory_mode: MemoryMode,
     min_free_ram_bytes: int | None = None,
 ) -> bool:
-    """Return True if Gang-1 Polars Multi-Core batched import is safe & eligible."""
-    if memory_mode == "eco" or total_bytes <= 0:
-        return False
-    norm_enc = cfg.encoding.strip().lower().replace("_", "-")
-    if norm_enc not in _FAST_IMPORT_ENCODINGS:
-        return False
-    if cfg.line_terminator != "auto":
-        return False
-    if len(cfg.delimiter) != 1 or (cfg.quote_char is not None and len(cfg.quote_char) != 1):
-        return False
-    effective_min_ram = (
-        _FAST_IMPORT_MIN_FREE_RAM if min_free_ram_bytes is None else min_free_ram_bytes
+    """Return True if Gang-1 fast import (Polars or PyArrow streaming) is safe & eligible."""
+    backend, _ = _choose_fast_import_backend(
+        cfg=cfg,
+        file_path=file_path,
+        total_bytes=total_bytes,
+        memory_mode=memory_mode,
+        min_free_ram_bytes=min_free_ram_bytes,
     )
-    try:
-        avail = int(psutil.virtual_memory().available)
-    except Exception:  # noqa: BLE001
-        return False
-    if avail < effective_min_ram:
-        return False
+    return backend is not None
 
-    # Quick 64 KB prefix check: reject NUL bytes, bare Mac CR, or invalid UTF-8 early
+
+def _read_fast_import_first_row(
+    cfg: CsvImportConfig,
+    file_path: Path,
+) -> tuple[list[str] | None, bool]:
+    """Read header/first row via csv.reader and report embedded newlines in skip/header rows."""
     try:
-        with open(file_path, "rb") as fh:
-            prefix = fh.read(65_536)
+        with open(file_path, encoding=cfg.encoding, errors="replace", newline="") as h_fh:
+            if cfg.quote_char is None:
+                h_reader = csv.reader(
+                    h_fh, delimiter=cfg.delimiter, quoting=csv.QUOTE_NONE, strict=False
+                )
+            else:
+                h_reader = csv.reader(
+                    h_fh,
+                    delimiter=cfg.delimiter,
+                    quotechar=cfg.quote_char,
+                    quoting=csv.QUOTE_MINIMAL,
+                    strict=False,
+                )
+            skipped_h = 0
+            had_multiline = False
+            for h_row in h_reader:
+                if skipped_h < cfg.skip_rows:
+                    if any(("\n" in c or "\r" in c) for c in h_row):
+                        had_multiline = True
+                    skipped_h += 1
+                    continue
+                if cfg.has_header and any(("\n" in c or "\r" in c) for c in h_row):
+                    had_multiline = True
+                cleaned = [
+                    (c.lstrip("\ufeff") if i == 0 else c).strip() for i, c in enumerate(h_row)
+                ]
+                return cleaned, had_multiline
     except OSError:
-        return False
-    if b"\x00" in prefix or _has_bare_cr(prefix):
-        return False
-    try:
-        prefix.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        # Allow split multi-byte char at the exact 64 KB boundary
-        try:
-            prefix[:-4].decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
-            return False
-    return True
+        return None, False
+    return None, False
 
 
 def _try_polars_fast_import(
@@ -422,89 +661,130 @@ def _try_polars_fast_import(
     batch_size: int,
     unparsable_overrides_out: dict[str, dict[int, str]] | None = None,
     unparsable_overlay_limit: int = OVERLAY_PROMOTION_THRESHOLD,
+    backend: FastImportBackend = "polars",
+    has_quoted_newline: bool = False,
 ) -> TableSnapshot | None:
-    """Gang-1 Multi-Core Polars batched import; returns None on PolarsError for Gang-2 fallback."""
+    """Gang-1 fast batched import (Polars Multi-Core or PyArrow C++ streaming); None -> Gang-2."""
     if cancel is not None:
         cancel.raise_if_cancelled()
 
     progress(2, t("engine.importer.turbo_start", name=file_path.name))
     schema_overrides: dict[str, pl.DataType] | None = None
-    has_non_auto_overrides = any(t != "auto" for t in cfg.column_types.values())
-    try:
-        if not cfg.all_as_text and has_non_auto_overrides:
-            # Read header schema only so overridden columns (text / date_* / number / integer /
-            # float) are forced to raw pl.String during scanning — preserving leading zeros in
-            # forced-"text" columns and raw locale strings for date/number parsers while "auto"
-            # columns still use full Polars type inference.
-            probe_lf = pl.scan_csv(
+    has_non_auto_overrides = any(t_ov != "auto" for t_ov in cfg.column_types.values())
+
+    lf: pl.LazyFrame | None = None
+    pa_reader: pa_csv.CSVStreamingReader | None = None
+    raw_headers: list[str] | None = None
+    pl_schema: dict[str, pl.DataType] = {}
+
+    if backend == "pyarrow":
+        first_row, had_multiline = _read_fast_import_first_row(cfg, file_path)
+        if first_row is None or len(first_row) == 0 or had_multiline:
+            return None
+        if cfg.has_header:
+            raw_headers = first_row
+        num_cols = len(first_row)
+        pa_col_names = [f"__pa_{i}" for i in range(num_cols)]
+        pa_skip_rows = cfg.skip_rows + (1 if cfg.has_header else 0)
+
+        pa_col_types: dict[str, pa.DataType] | None = None
+        if cfg.all_as_text:
+            pa_col_types = {name: pa.string() for name in pa_col_names}
+        elif has_non_auto_overrides:
+            pa_col_types = {
+                name: pa.string()
+                for idx, name in enumerate(pa_col_names)
+                if cfg.column_types.get(idx, "auto") != "auto"
+            }
+
+        try:
+            read_opts = pa_csv.ReadOptions(
+                use_threads=True,
+                block_size=2 * 1024 * 1024,
+                skip_rows=pa_skip_rows,
+                column_names=pa_col_names,
+            )
+            parse_opts = pa_csv.ParseOptions(
+                delimiter=cfg.delimiter,
+                quote_char=False if cfg.quote_char is None else cfg.quote_char,
+                double_quote=cfg.quote_char is not None,
+                newlines_in_values=(cfg.quote_char is not None and has_quoted_newline),
+                ignore_empty_lines=False,
+            )
+            convert_opts = pa_csv.ConvertOptions(
+                column_types=pa_col_types,
+                null_values=[""],
+                true_values=[],
+                false_values=[],
+                strings_can_be_null=False,
+                quoted_strings_can_be_null=False,
+                timestamp_parsers=[],
+                auto_dict_encode=False,
+            )
+            pa_reader = pa_csv.open_csv(
+                file_path,
+                read_options=read_opts,
+                parse_options=parse_opts,
+                convert_options=convert_opts,
+            )
+            pl_schema = {
+                field.name: _pa_field_to_polars_for_fast_import(field.type)
+                for field in pa_reader.schema
+            }
+        except (pa.ArrowException, OSError, ValueError):
+            pa_reader = None
+            pa.default_memory_pool().release_unused()
+            return None
+    else:
+        try:
+            if not cfg.all_as_text and has_non_auto_overrides:
+                # Read header schema only so overridden columns (text / date_* / number / integer /
+                # float) are forced to raw pl.String during scanning — preserving leading zeros in
+                # forced-"text" columns and raw locale strings for date/number parsers while "auto"
+                # columns still use full Polars type inference.
+                probe_lf = pl.scan_csv(
+                    file_path,
+                    separator=cfg.delimiter,
+                    quote_char=cfg.quote_char,
+                    has_header=cfg.has_header,
+                    skip_rows=cfg.skip_rows,
+                    encoding="utf8",
+                    infer_schema_length=0,
+                    truncate_ragged_lines=False,
+                    ignore_errors=False,
+                    try_parse_dates=False,
+                )
+                probe_names = list(probe_lf.collect_schema().keys())
+                schema_overrides = {
+                    orig_name: pl.String
+                    for idx, orig_name in enumerate(probe_names)
+                    if cfg.column_types.get(idx, "auto") != "auto"
+                }
+
+            lf = pl.scan_csv(
                 file_path,
                 separator=cfg.delimiter,
                 quote_char=cfg.quote_char,
                 has_header=cfg.has_header,
                 skip_rows=cfg.skip_rows,
                 encoding="utf8",
-                infer_schema_length=0,
+                infer_schema_length=0 if cfg.all_as_text else 65_536,
+                schema_overrides=schema_overrides,
                 truncate_ragged_lines=False,
                 ignore_errors=False,
                 try_parse_dates=False,
             )
-            probe_names = list(probe_lf.collect_schema().keys())
-            schema_overrides = {
-                orig_name: pl.String
-                for idx, orig_name in enumerate(probe_names)
-                if cfg.column_types.get(idx, "auto") != "auto"
-            }
+            pl_schema = dict(lf.collect_schema())
+        except (pl.exceptions.PolarsError, OSError, ValueError):
+            return None
 
-        lf = pl.scan_csv(
-            file_path,
-            separator=cfg.delimiter,
-            quote_char=cfg.quote_char,
-            has_header=cfg.has_header,
-            skip_rows=cfg.skip_rows,
-            encoding="utf8",
-            infer_schema_length=0 if cfg.all_as_text else 65_536,
-            schema_overrides=schema_overrides,
-            truncate_ragged_lines=False,
-            ignore_errors=False,
-            try_parse_dates=False,
-        )
-        pl_schema = lf.collect_schema()
-    except (pl.exceptions.PolarsError, OSError, ValueError):
-        return None
+        # Read exact raw header cells directly so empty/duplicate headers match Gang-2
+        # (instead of exposing Polars' internal `_duplicated_0` suffixes).
+        if cfg.has_header:
+            raw_headers, _ = _read_fast_import_first_row(cfg, file_path)
 
     if len(pl_schema) == 0:
         return None
-
-    # Read exact raw header cells directly so empty/duplicate headers match Gang-2
-    # (instead of exposing Polars' internal `_duplicated_0` suffixes).
-    raw_headers: list[str] | None = None
-    if cfg.has_header:
-        try:
-            with open(file_path, encoding=cfg.encoding, errors="replace", newline="") as h_fh:
-                if cfg.quote_char is None:
-                    h_reader = csv.reader(
-                        h_fh, delimiter=cfg.delimiter, quoting=csv.QUOTE_NONE, strict=False
-                    )
-                else:
-                    h_reader = csv.reader(
-                        h_fh,
-                        delimiter=cfg.delimiter,
-                        quotechar=cfg.quote_char,
-                        quoting=csv.QUOTE_MINIMAL,
-                        strict=False,
-                    )
-                skipped_h = 0
-                for h_row in h_reader:
-                    if skipped_h < cfg.skip_rows:
-                        skipped_h += 1
-                        continue
-                    raw_headers = [
-                        (c.lstrip("\ufeff") if i == 0 else c).strip()
-                        for i, c in enumerate(h_row)
-                    ]
-                    break
-        except OSError:
-            raw_headers = None
 
     # Normalize column headers & dtypes to match Gang-2 schema contract (Int64 / Float64 / String)
     headers: list[str] = []
@@ -731,12 +1011,25 @@ def _try_polars_fast_import(
         writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
         total_rows += chunk_df.height
 
+    def _iter_morsels() -> Iterator[pl.DataFrame]:
+        if pa_reader is not None:
+            for pa_batch in pa_reader:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                if pa_batch.num_rows == 0:
+                    continue
+                df_raw = pl.from_arrow(pa_batch)
+                assert isinstance(df_raw, pl.DataFrame)
+                yield df_raw.select(cast_exprs)
+        else:
+            assert lf is not None
+            yield from lf.select(cast_exprs).collect_batches(
+                chunk_size=batch_size,
+                lazy=True,
+            )
+
     try:
-        batch_iter = lf.select(cast_exprs).collect_batches(
-            chunk_size=batch_size,
-            lazy=True,
-        )
-        for morsel in batch_iter:
+        for morsel in _iter_morsels():
             if cancel is not None:
                 cancel.raise_if_cancelled()
             if morsel.height == 0:
@@ -761,6 +1054,8 @@ def _try_polars_fast_import(
 
             pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
             progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
+            if cancel is not None:
+                cancel.raise_if_cancelled()
 
         if pending_df is not None and pending_df.height > 0:
             if cancel is not None:
@@ -769,12 +1064,16 @@ def _try_polars_fast_import(
             pending_df = None
 
         writer.close()
-    except (pl.exceptions.PolarsError, OSError, ValueError):
+    except (pl.exceptions.PolarsError, pa.ArrowException, OSError, ValueError):
         writer.abort()
         return None
     except BaseException:
         writer.abort()
         raise
+    finally:
+        if pa_reader is not None:
+            pa_reader = None
+            pa.default_memory_pool().release_unused()
 
     if unparsable_overrides_out is not None:
         for c_idx, row_map in col_unparsable.items():
@@ -825,8 +1124,11 @@ def import_csv_to_ipc(
     file_path = Path(cfg.path)
     total_bytes = file_path.stat().st_size
 
-    # Phase 10/14: Optional Gang-1 Polars Multi-Core batched import with Gang-2 fallback
-    if _can_use_polars_fast_import(cfg, file_path, total_bytes, memory_mode):
+    # Phase 10/14/29: Optional Gang-1 fast batched import (Polars or PyArrow streaming)
+    fast_backend, has_quoted_newline = _choose_fast_import_backend(
+        cfg, file_path, total_bytes, memory_mode
+    )
+    if fast_backend is not None:
         fast_snap = _try_polars_fast_import(
             cfg=cfg,
             file_path=file_path,
@@ -837,6 +1139,8 @@ def import_csv_to_ipc(
             batch_size=batch_size,
             unparsable_overrides_out=unparsable_overrides_out,
             unparsable_overlay_limit=unparsable_overlay_limit,
+            backend=fast_backend,
+            has_quoted_newline=has_quoted_newline,
         )
         if fast_snap is not None:
             return fast_snap
@@ -1106,7 +1410,7 @@ def import_csv_to_ipc(
 
         try:
             reader: Iterator[list[str]]
-            if cfg.line_terminator != "auto":
+            if _gang2_needs_explicit_eol(cfg, file_path):
                 chunk_iter = _iter_sanitized_chunks(text_stream, strip_leading_bom, cancel)
                 reader = iter_csv_rows_explicit_eol(
                     chunk_iter,

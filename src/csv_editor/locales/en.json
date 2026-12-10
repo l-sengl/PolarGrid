@@ -51,7 +51,7 @@
       "none_disabled": "None (disabled)"
     },
     "eol": {
-      "auto": "Auto",
+      "auto": "All line endings",
       "crlf": "CRLF (\\r\\n)",
       "lf": "LF (\\n)",
       "cr": "CR (\\r)",
