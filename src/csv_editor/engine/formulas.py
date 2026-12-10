@@ -45,6 +45,7 @@ from csv_editor.engine.types import (
     noop_progress,
     parse_excel_col_name,
 )
+from csv_editor.i18n import t
 
 # Canonical English Calc function names (German aliases mapped here)
 _FUNC_ALIASES: dict[str, str] = {
@@ -1009,7 +1010,7 @@ def _build_polars_expr_from_text(
         upper = name_or_id.upper()
         if upper in by_letter:
             return _track(by_letter[upper])
-        raise KeyError(f"Unbekannte Spalte: {name_or_id!r}")
+        raise KeyError(t("engine.formulas.unknown_column", col=repr(name_or_id)))
 
     env: dict[str, Any] = {"pl": pl, "c": c, "math": math}
     for idx, col in enumerate(columns):
@@ -1332,7 +1333,7 @@ def apply_expression_column_op(
                         phys_to_base_vrow[pid_i] = brow_i
                 bpos += int(chunk.size)
 
-    progress(0, f"Berechne Spalte '{target_col_name}'...")
+    progress(0, t("engine.formulas.start", name=target_col_name))
 
     if phys_count > 0:
         sidecar_path = temp_store.next_path(prefix="sidecar", suffix=".arrow")
@@ -1430,7 +1431,7 @@ def apply_expression_column_op(
                 )
 
                 pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
-                progress(pct, f"Berechne '{target_col_name}' ({pct} %)...")
+                progress(pct, t("engine.formulas.progress", name=target_col_name, pct=pct))
         except BaseException:
             if writer is not None:
                 writer.abort()
@@ -1518,5 +1519,5 @@ def apply_expression_column_op(
         )
         new_cols = (*snapshot.columns, new_ref)
 
-    progress(100, f"Spalte '{new_ref.name}' berechnet.")
+    progress(100, t("engine.formulas.done", name=new_ref.name))
     return new_cols, cur_overlay

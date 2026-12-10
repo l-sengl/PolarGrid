@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QPushButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.csv_engine import CsvEngine
-from csv_editor.engine.dates import IMPORT_COLUMN_TYPE_OPTIONS
+from csv_editor.engine.dates import get_import_column_type_options
 from csv_editor.engine.types import (
     CsvImportConfig,
     ImportColumnType,
@@ -34,6 +35,8 @@ from csv_editor.engine.types import (
     SniffResult,
     excel_col_name,
 )
+from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
+from csv_editor.i18n import t
 
 _COMMON_ENCODINGS: tuple[str, ...] = (
     "utf-8",
@@ -46,95 +49,107 @@ _COMMON_ENCODINGS: tuple[str, ...] = (
     "latin-1",
 )
 
-_DELIMITER_PRESETS: tuple[tuple[str, str], ...] = (
-    ("Semikolon (;)", ";"),
-    ("Komma (,)", ","),
-    ("Tabulator (\\t)", "\t"),
-    ("Pipe (|)", "|"),
-    ("Andere:", "__custom__"),
-)
 
-_QUOTE_OPTIONS: tuple[tuple[str, str | None], ...] = (
-    ('Doppelte Anführungszeichen (")', '"'),
-    ("Einfache Anführungszeichen (')", "'"),
-    ("Keins (deaktiviert)", None),
-)
+def _get_delimiter_presets() -> tuple[tuple[str, str], ...]:
+    return (
+        (t("common.delimiters.semicolon"), ";"),
+        (t("common.delimiters.comma"), ","),
+        (t("common.delimiters.tab"), "\t"),
+        (t("common.delimiters.pipe"), "|"),
+        (t("common.delimiters.other"), "__custom__"),
+    )
 
-_EOL_OPTIONS: tuple[tuple[str, LineTerminatorOption], ...] = (
-    ("Auto", "auto"),
-    ("CRLF (\\r\\n)", "\r\n"),
-    ("LF (\\n)", "\n"),
-    ("CR (\\r)", "\r"),
-)
 
-_IMPORT_DATE_TARGET_FORMATS: tuple[tuple[str, str], ...] = (
-    ("ISO (JJJJ-MM-TT)", "YYYY-MM-DD"),
-    ("Deutsch (TT.MM.JJJJ)", "TT.MM.JJJJ"),
-    ("US (MM/TT/JJJJ)", "MM/TT/JJJJ"),
-    ("ISO Zeitstempel (JJJJ-MM-TT HH:MM:SS)", "JJJJ-MM-TT HH:MM:SS"),
-    ("Deutsch Zeitstempel (TT.MM.JJJJ HH:MM:SS)", "TT.MM.JJJJ HH:MM:SS"),
-)
+def _get_quote_options() -> tuple[tuple[str, str | None], ...]:
+    return (
+        (t("common.quotes.double"), '"'),
+        (t("common.quotes.single"), "'"),
+        (t("common.quotes.none_disabled"), None),
+    )
 
-_COL_TYPE_BADGE: dict[ImportColumnType, str] = {
-    "auto": "",
-    "text": " [Text]",
-    "number": " [Zahl]",
-    "integer": " [Ganzzahl]",
-    "float": " [Dezimal]",
-    "date_dmy": " [TMJ]",
-    "date_mdy": " [MTJ]",
-    "date_ymd": " [JMT]",
-}
+
+def _get_eol_options() -> tuple[tuple[str, LineTerminatorOption], ...]:
+    return (
+        (t("common.eol.auto"), "auto"),
+        (t("common.eol.crlf"), "\r\n"),
+        (t("common.eol.lf"), "\n"),
+        (t("common.eol.cr"), "\r"),
+    )
+
+
+def _get_import_date_target_formats() -> tuple[tuple[str, str], ...]:
+    return (
+        (t("common.import_date_formats.iso"), "YYYY-MM-DD"),
+        (t("common.import_date_formats.de"), "TT.MM.JJJJ"),
+        (t("common.import_date_formats.us"), "MM/TT/JJJJ"),
+        (t("common.import_date_formats.iso_ts"), "JJJJ-MM-TT HH:MM:SS"),
+        (t("common.import_date_formats.de_ts"), "TT.MM.JJJJ HH:MM:SS"),
+    )
+
+
+def _get_col_type_badge(col_type: ImportColumnType) -> str:
+    if col_type == "auto":
+        return ""
+    return t(f"dialogs.import_wizard.badge_{col_type}")
 
 
 class ImportWizardDialog(QDialog):
     """LibreOffice-style CSV import configuration dialog with instant preview."""
+
+    defaults_saved = Signal(object)
 
     def __init__(
         self,
         engine: CsvEngine,
         file_path: Path,
         parent: QWidget | None = None,
+        user_config: UserConfig | None = None,
+        config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._file_path = Path(file_path)
+        self._config_path = config_path
+        self._user_config = (
+            user_config if user_config is not None else load_user_config(config_path)
+        )
         self._updating_controls = False
         self._column_types: dict[int, ImportColumnType] = {}
         self._last_headers: list[str] = []
         self.column_type_combos: list[QComboBox] = []
 
-        self.setWindowTitle(f"CSV-Import-Assistent — {self._file_path.name}")
+        self.setWindowTitle(t("dialogs.import_wizard.title", name=self._file_path.name))
         self.resize(900, 620)
 
         self._build_ui()
 
-        # Run initial auto-detection
+        # Run initial auto-detection (dialect stays 100% file-specific)
         initial = self._engine.sniff(self._file_path)
         self._apply_sniff_result(initial, populate_controls=True)
+        self._apply_user_import_preferences(initial.detected_config)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        header_info = QLabel(f"<b>Datei:</b> {self._file_path}", self)
+        header_info = QLabel(t("dialogs.import_wizard.file_label", path=self._file_path), self)
         header_info.setWordWrap(True)
         root.addWidget(header_info)
 
         # Options container (two columns side by side)
         options_row = QHBoxLayout()
 
-        left_group = QGroupBox("Format && Kodierung", self)
+        left_group = QGroupBox(t("dialogs.import_wizard.group_format"), self)
         left_form = QFormLayout(left_group)
 
         self.encoding_combo = QComboBox(self)
         self.encoding_combo.setEditable(True)
         self.encoding_combo.addItems(_COMMON_ENCODINGS)
-        left_form.addRow("Zeichensatz (Encoding):", self.encoding_combo)
+        left_form.addRow(t("dialogs.import_wizard.encoding"), self.encoding_combo)
 
         delim_row = QHBoxLayout()
         self.delimiter_combo = QComboBox(self)
-        for label, value in _DELIMITER_PRESETS:
+        for label, value in _get_delimiter_presets():
             self.delimiter_combo.addItem(label, value)
         self.custom_delimiter_edit = QLineEdit(self)
         self.custom_delimiter_edit.setMaxLength(1)
@@ -143,41 +158,44 @@ class ImportWizardDialog(QDialog):
         self.custom_delimiter_edit.setEnabled(False)
         delim_row.addWidget(self.delimiter_combo, 1)
         delim_row.addWidget(self.custom_delimiter_edit)
-        left_form.addRow("Trennzeichen:", delim_row)
+        left_form.addRow(t("dialogs.import_wizard.delimiter"), delim_row)
 
         self.quote_combo = QComboBox(self)
-        for label, value in _QUOTE_OPTIONS:
+        for label, value in _get_quote_options():
             self.quote_combo.addItem(label, value)
-        left_form.addRow("Texttrenner (Quote):", self.quote_combo)
+        left_form.addRow(t("dialogs.import_wizard.quote"), self.quote_combo)
 
         eol_row = QHBoxLayout()
         self.eol_combo = QComboBox(self)
-        for label, value in _EOL_OPTIONS:
+        for label, value in _get_eol_options():
             self.eol_combo.addItem(label, value)
         self.detected_eol_label = QLabel("", self)
         eol_row.addWidget(self.eol_combo, 1)
         eol_row.addWidget(self.detected_eol_label)
-        left_form.addRow("Zeilenende:", eol_row)
+        left_form.addRow(t("dialogs.import_wizard.eol"), eol_row)
 
         options_row.addWidget(left_group, 1)
 
-        right_group = QGroupBox("Zeilen && Datentypen", self)
+        right_group = QGroupBox(t("dialogs.import_wizard.group_rows_types"), self)
         right_form = QFormLayout(right_group)
 
         self.skip_rows_spin = QSpinBox(self)
         self.skip_rows_spin.setRange(0, 1_000_000)
         self.skip_rows_spin.setValue(0)
-        right_form.addRow("Zeilen überspringen:", self.skip_rows_spin)
+        right_form.addRow(t("dialogs.import_wizard.skip_rows"), self.skip_rows_spin)
 
-        self.has_header_check = QCheckBox("Erste Zeile als Spaltenköpfe verwenden", self)
+        self.has_header_check = QCheckBox(t("dialogs.import_wizard.has_header"), self)
         self.has_header_check.setChecked(True)
         right_form.addRow("", self.has_header_check)
 
-        self.all_as_text_check = QCheckBox(
-            "Alles als Text laden (erhält führende Nullen)", self
-        )
+        self.all_as_text_check = QCheckBox(t("dialogs.import_wizard.all_as_text"), self)
         self.all_as_text_check.setChecked(True)
         right_form.addRow("", self.all_as_text_check)
+
+        self.trim_whitespace_check = QCheckBox(t("dialogs.import_wizard.trim_whitespace"), self)
+        self.trim_whitespace_check.setChecked(False)
+        self.trim_whitespace_check.setToolTip(t("dialogs.import_wizard.trim_whitespace_tooltip"))
+        right_form.addRow("", self.trim_whitespace_check)
 
         options_row.addWidget(right_group, 1)
         root.addLayout(options_row)
@@ -190,13 +208,13 @@ class ImportWizardDialog(QDialog):
         root.addWidget(self.warning_label)
 
         preview_header_row = QHBoxLayout()
-        preview_label = QLabel("<b>Vorschau (erste 100 Zeilen):</b>", self)
+        preview_label = QLabel(t("dialogs.import_wizard.preview_header"), self)
         preview_header_row.addWidget(preview_label)
         preview_header_row.addStretch(1)
 
-        preview_header_row.addWidget(QLabel("Datumsziel:", self))
+        preview_header_row.addWidget(QLabel(t("dialogs.import_wizard.date_target"), self))
         self.date_target_format_combo = QComboBox(self)
-        for label, fmt in _IMPORT_DATE_TARGET_FORMATS:
+        for label, fmt in _get_import_date_target_formats():
             self.date_target_format_combo.addItem(label, fmt)
         preview_header_row.addWidget(self.date_target_format_combo)
 
@@ -212,7 +230,9 @@ class ImportWizardDialog(QDialog):
         self.column_type_bar = QWidget(self.preview_container)
         self.column_type_bar.setFixedHeight(bar_height)
 
-        self._type_corner_label = QLabel("Typ:", self.column_type_bar)
+        self._type_corner_label = QLabel(
+            t("dialogs.import_wizard.type_corner"), self.column_type_bar
+        )
         self._type_corner_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
@@ -250,19 +270,29 @@ class ImportWizardDialog(QDialog):
         self.preview_table.viewport().installEventFilter(self)
         self.column_type_bar.installEventFilter(self)
 
+        bottom_row = QHBoxLayout()
+        self.save_default_button = QPushButton(t("common.save_as_default"), self)
+        self.save_default_button.setToolTip(t("dialogs.import_wizard.save_default_tooltip"))
+        self.save_default_button.clicked.connect(self.save_as_default)
+        self.save_default_status_label = QLabel("", self)
+        bottom_row.addWidget(self.save_default_button)
+        bottom_row.addWidget(self.save_default_status_label)
+        bottom_row.addStretch(1)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
             self,
         )
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Importieren")
+            ok_btn.setText(t("dialogs.import_wizard.import_btn"))
         cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_btn is not None:
-            cancel_btn.setText("Abbrechen")
+            cancel_btn.setText(t("common.cancel"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        bottom_row.addWidget(buttons)
+        root.addLayout(bottom_row)
 
         # Wire live preview updates
         self.encoding_combo.currentTextChanged.connect(self._on_option_changed)
@@ -273,7 +303,56 @@ class ImportWizardDialog(QDialog):
         self.skip_rows_spin.valueChanged.connect(self._on_option_changed)
         self.has_header_check.toggled.connect(self._on_option_changed)
         self.all_as_text_check.toggled.connect(self._on_all_as_text_toggled)
+        self.trim_whitespace_check.toggled.connect(self._on_option_changed)
         self.date_target_format_combo.currentIndexChanged.connect(self._on_option_changed)
+
+    def _apply_user_import_preferences(self, detected_cfg: CsvImportConfig) -> None:
+        """Apply file-independent user import defaults without touching sniffed dialect."""
+        ucfg = self._user_config
+        needs_refresh = (
+            ucfg.import_has_header != detected_cfg.has_header
+            or ucfg.import_all_as_text != detected_cfg.all_as_text
+            or ucfg.import_trim_whitespace != detected_cfg.trim_whitespace
+            or ucfg.import_date_target_format != detected_cfg.import_date_target_format
+        )
+        self._updating_controls = True
+        try:
+            self.has_header_check.setChecked(ucfg.import_has_header)
+            self.all_as_text_check.setChecked(ucfg.import_all_as_text)
+            self.trim_whitespace_check.setChecked(ucfg.import_trim_whitespace)
+            self._column_types.clear()
+
+            fmt = ucfg.import_date_target_format
+            fmt_idx = self.date_target_format_combo.findData(fmt)
+            if fmt_idx >= 0:
+                self.date_target_format_combo.setCurrentIndex(fmt_idx)
+            elif fmt:
+                self.date_target_format_combo.addItem(fmt, fmt)
+                self.date_target_format_combo.setCurrentIndex(
+                    self.date_target_format_combo.count() - 1
+                )
+        finally:
+            self._updating_controls = False
+
+        if needs_refresh:
+            self.refresh_preview()
+        else:
+            self._sync_column_dropdown_values()
+
+    def save_as_default(self) -> UserConfig:
+        """Persist only stable import preferences (never file-specific dialect parameters)."""
+        cfg = load_user_config(self._config_path)
+        cfg.import_all_as_text = self.all_as_text_check.isChecked()
+        cfg.import_trim_whitespace = self.trim_whitespace_check.isChecked()
+        cfg.import_has_header = self.has_header_check.isChecked()
+        cfg.import_date_target_format = str(
+            self.date_target_format_combo.currentData() or "YYYY-MM-DD"
+        )
+        save_user_config(cfg, path=self._config_path)
+        self._user_config = cfg
+        self.save_default_status_label.setText(t("dialogs.import_wizard.save_default_done"))
+        self.defaults_saved.emit(cfg)
+        return cfg
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -317,7 +396,7 @@ class ImportWizardDialog(QDialog):
                     QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
                 )
                 combo.setMinimumContentsLength(6)
-                for label, value in IMPORT_COLUMN_TYPE_OPTIONS:
+                for label, value in get_import_column_type_options():
                     combo.addItem(label, value)
                 combo.view().setMinimumWidth(220)
                 combo.currentIndexChanged.connect(
@@ -330,7 +409,11 @@ class ImportWizardDialog(QDialog):
             zip(self.column_type_combos, headers, strict=True)
         ):
             combo.setToolTip(
-                f"Spaltentyp für {excel_col_name(col_idx)}: {name}"
+                t(
+                    "dialogs.import_wizard.col_type_tooltip",
+                    col_letter=excel_col_name(col_idx),
+                    name=name,
+                )
             )
 
         self._sync_column_dropdown_values()
@@ -490,6 +573,7 @@ class ImportWizardDialog(QDialog):
             all_as_text=all_as_text,
             column_types=effective_col_types,
             import_date_target_format=target_fmt,
+            trim_whitespace=self.trim_whitespace_check.isChecked(),
         )
 
     def refresh_preview(self) -> None:
@@ -535,6 +619,7 @@ class ImportWizardDialog(QDialog):
                 self.skip_rows_spin.setValue(cfg.skip_rows)
                 self.has_header_check.setChecked(cfg.has_header)
                 self.all_as_text_check.setChecked(cfg.all_as_text)
+                self.trim_whitespace_check.setChecked(cfg.trim_whitespace)
                 if cfg.all_as_text:
                     self._column_types.clear()
                 else:
@@ -545,10 +630,7 @@ class ImportWizardDialog(QDialog):
         self.detected_eol_label.setText(f"({result.detected_eol_display})")
 
         if result.had_encoding_replacements:
-            self.warning_label.setText(
-                "Hinweis: Ungültige Byte-Sequenzen wurden mit dem gewählten Zeichensatz als "
-                "'\ufffd' (U+FFFD) ersetzt. Prüfen Sie ggf. ein anderes Encoding (z. B. cp1252)."
-            )
+            self.warning_label.setText(t("dialogs.import_wizard.encoding_warning"))
             self.warning_label.setVisible(True)
         else:
             self.warning_label.setVisible(False)
@@ -568,7 +650,7 @@ class ImportWizardDialog(QDialog):
         self.preview_table.setHorizontalHeaderLabels(
             [
                 f"{excel_col_name(i)}: {name}"
-                f"{_COL_TYPE_BADGE.get(self._effective_column_type(i), '')}"
+                f"{_get_col_type_badge(self._effective_column_type(i))}"
                 for i, name in enumerate(headers)
             ]
         )

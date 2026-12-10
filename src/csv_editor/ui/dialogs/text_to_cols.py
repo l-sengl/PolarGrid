@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -23,16 +25,20 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import ColumnRef, excel_col_name
+from csv_editor.engine.user_config import UserConfig, load_user_config
+from csv_editor.i18n import t
 
-_DELIMITER_PRESETS: list[tuple[str, str | None]] = [
-    ("Komma (,)", ","),
-    ("Semikolon (;)", ";"),
-    ("Tabulator (\\t)", "\t"),
-    ("Bindestrich (-)", "-"),
-    ("Leerzeichen ( )", " "),
-    ("Pipe (|)", "|"),
-    ("Benutzerdefiniert...", None),
-]
+
+def _get_delimiter_presets() -> list[tuple[str, str | None]]:
+    return [
+        (t("common.delimiters.comma"), ","),
+        (t("common.delimiters.semicolon"), ";"),
+        (t("common.delimiters.tab"), "\t"),
+        (t("common.delimiters.hyphen"), "-"),
+        (t("common.delimiters.space"), " "),
+        (t("common.delimiters.pipe"), "|"),
+        (t("common.delimiters.custom"), None),
+    ]
 
 PREVIEW_ROW_LIMIT: int = 20
 
@@ -46,13 +52,18 @@ class TextToColumnsDialog(QDialog):
         columns: Sequence[ColumnRef],
         initial_col_idx: int = 0,
         parent: QWidget | None = None,
+        user_config: UserConfig | None = None,
+        config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._columns = list(columns)
+        self._user_config = (
+            user_config if user_config is not None else load_user_config(config_path)
+        )
         self._sample_cache: dict[str, list[str]] = {}
 
-        self.setWindowTitle("Text in Spalten")
+        self.setWindowTitle(t("dialogs.text_to_cols.title"))
         self.setMinimumWidth(620)
         self.setMinimumHeight(460)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -71,12 +82,12 @@ class TextToColumnsDialog(QDialog):
 
         delim_row = QHBoxLayout()
         self.delim_combo = QComboBox(self)
-        for label, delim in _DELIMITER_PRESETS:
+        for label, delim in _get_delimiter_presets():
             self.delim_combo.addItem(label, delim)
         self.delim_combo.currentIndexChanged.connect(self._on_delim_preset_changed)
 
         self.custom_delim_edit = QLineEdit(self)
-        self.custom_delim_edit.setPlaceholderText("Trennzeichen...")
+        self.custom_delim_edit.setPlaceholderText(t("dialogs.text_to_cols.custom_placeholder"))
         self.custom_delim_edit.setVisible(False)
         self.custom_delim_edit.textChanged.connect(self._refresh_preview)
 
@@ -86,15 +97,25 @@ class TextToColumnsDialog(QDialog):
         self.max_splits_spin = QSpinBox(self)
         self.max_splits_spin.setRange(0, 255)
         self.max_splits_spin.setValue(0)
-        self.max_splits_spin.setSpecialValueText("Automatisch (alle Teile)")
+        self.max_splits_spin.setSpecialValueText(t("dialogs.text_to_cols.max_splits_auto"))
         self.max_splits_spin.valueChanged.connect(self._refresh_preview)
 
-        form.addRow("Quellspalte:", self.col_combo)
-        form.addRow("Trennzeichen:", delim_row)
-        form.addRow("Max. Trennungen:", self.max_splits_spin)
+        self.trim_whitespace_check = QCheckBox(t("dialogs.text_to_cols.trim_whitespace"), self)
+        self.trim_whitespace_check.setChecked(self._user_config.text_to_cols_trim_whitespace)
+        self.trim_whitespace_check.setToolTip(
+            t("dialogs.text_to_cols.trim_whitespace_tooltip")
+        )
+        self.trim_whitespace_check.toggled.connect(self._refresh_preview)
+
+        form.addRow(t("dialogs.text_to_cols.source_col"), self.col_combo)
+        form.addRow(t("dialogs.text_to_cols.delimiter"), delim_row)
+        form.addRow(t("dialogs.text_to_cols.max_splits"), self.max_splits_spin)
+        form.addRow("", self.trim_whitespace_check)
         root.addLayout(form)
 
-        root.addWidget(QLabel(f"Live-Vorschau (erste {PREVIEW_ROW_LIMIT} Zeilen):", self))
+        root.addWidget(
+            QLabel(t("dialogs.text_to_cols.preview_label", rows=PREVIEW_ROW_LIMIT), self)
+        )
 
         self.preview_table = QTableWidget(self)
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -106,9 +127,9 @@ class TextToColumnsDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel_btn = QPushButton("Abbrechen", self)
+        cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        self.apply_btn = QPushButton("Aufteilen", self)
+        self.apply_btn = QPushButton(t("dialogs.text_to_cols.split_btn"), self)
         self.apply_btn.setDefault(True)
         self.apply_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
@@ -152,11 +173,14 @@ class TextToColumnsDialog(QDialog):
 
         samples = self._get_sample_values(str(col_id))
         max_splits = self.max_splits_spin.value()
+        trim_ws = self.trim_whitespace_check.isChecked()
 
         split_rows: list[list[str]] = []
         max_cols = 1
         for txt in samples:
             parts = txt.split(delim, max_splits) if max_splits > 0 else txt.split(delim)
+            if trim_ws:
+                parts = [part.strip() for part in parts]
             split_rows.append(parts)
             if len(parts) > max_cols:
                 max_cols = len(parts)
@@ -164,7 +188,10 @@ class TextToColumnsDialog(QDialog):
         if max_splits > 0:
             max_cols = max_splits + 1
 
-        src_name = next((c.name for c in self._columns if c.col_id == col_id), "Spalte")
+        src_name = next(
+            (c.name for c in self._columns if c.col_id == col_id),
+            t("common.column_prefix"),
+        )
         headers = [f"{src_name}_{i + 1}" for i in range(max_cols)]
 
         self.preview_table.setRowCount(len(split_rows))
@@ -182,3 +209,7 @@ class TextToColumnsDialog(QDialog):
             self._current_delimiter(),
             self.max_splits_spin.value(),
         )
+
+    def trim_whitespace(self) -> bool:
+        """Return whether leading/trailing whitespace should be stripped from split columns."""
+        return self.trim_whitespace_check.isChecked()

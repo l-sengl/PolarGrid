@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QPointF, Qt
@@ -31,13 +32,15 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.csv_engine import CsvEngine
-from csv_editor.engine.dates import DATE_FORMAT_PRESETS, SOURCE_MODE_OPTIONS
+from csv_editor.engine.dates import get_date_format_presets, get_source_mode_options
 from csv_editor.engine.types import (
     ColumnRef,
     DateConversionConfig,
     DateOrderMode,
     excel_col_name,
 )
+from csv_editor.engine.user_config import UserConfig, load_user_config
+from csv_editor.i18n import t
 
 
 class _NoSnapBackScrollBar(QScrollBar):
@@ -74,10 +77,15 @@ class DateFormatDialog(QDialog):
         columns: tuple[ColumnRef, ...],
         initial_col_ids: list[str] | None = None,
         parent: QWidget | None = None,
+        user_config: UserConfig | None = None,
+        config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._columns = columns
+        self._user_config = (
+            user_config if user_config is not None else load_user_config(config_path)
+        )
         self._initial_col_ids = [
             cid for cid in (initial_col_ids or []) if any(c.col_id == cid for c in columns)
         ]
@@ -85,7 +93,7 @@ class DateFormatDialog(QDialog):
             self._initial_col_ids = [columns[0].col_id]
         self._syncing_preset = False
 
-        self.setWindowTitle("Datumsformat umstellen (Strg+1)")
+        self.setWindowTitle(t("dialogs.date_format.title"))
         self.resize(820, 560)
 
         self._build_ui()
@@ -104,13 +112,13 @@ class DateFormatDialog(QDialog):
         left_layout.setSpacing(8)
 
         # Column & Source Interpretation
-        src_group = QGroupBox("Quelle && Spalte", left_widget)
+        src_group = QGroupBox(t("dialogs.date_format.group_source"), left_widget)
         src_form = QFormLayout(src_group)
 
         self.column_combo = QComboBox(src_group)
         if len(self._initial_col_ids) > 1:
             self.column_combo.addItem(
-                f"Alle {len(self._initial_col_ids)} ausgewählten Spalten",
+                t("dialogs.date_format.all_selected_cols", count=len(self._initial_col_ids)),
                 "__multi__",
             )
         for idx, col in enumerate(self._columns):
@@ -120,22 +128,24 @@ class DateFormatDialog(QDialog):
             found = self.column_combo.findData(self._initial_col_ids[0])
             if found >= 0:
                 self.column_combo.setCurrentIndex(found)
-        src_form.addRow("Spalte:", self.column_combo)
+        src_form.addRow(t("dialogs.date_format.column_label"), self.column_combo)
 
         self.source_mode_combo = QComboBox(src_group)
-        for label, mode in SOURCE_MODE_OPTIONS:
+        for label, mode in get_source_mode_options():
             self.source_mode_combo.addItem(label, mode)
-        src_form.addRow("Quellformat:", self.source_mode_combo)
+        src_form.addRow(t("dialogs.date_format.source_format"), self.source_mode_combo)
 
         self.custom_source_edit = QLineEdit(src_group)
-        self.custom_source_edit.setPlaceholderText("z. B. TT.MM.JJJJ oder %d/%m/%Y")
+        self.custom_source_edit.setPlaceholderText(
+            t("dialogs.date_format.custom_source_placeholder")
+        )
         self.custom_source_edit.setEnabled(False)
-        src_form.addRow("Eigenes Quellmuster:", self.custom_source_edit)
+        src_form.addRow(t("dialogs.date_format.custom_source"), self.custom_source_edit)
 
         left_layout.addWidget(src_group)
 
         # Target Format Presets + Code
-        tgt_group = QGroupBox("Zielformat (LibreOffice-Calc-Codes)", left_widget)
+        tgt_group = QGroupBox(t("dialogs.date_format.group_target"), left_widget)
         tgt_layout = QVBoxLayout(tgt_group)
 
         self.preset_list = QListWidget(tgt_group)
@@ -147,46 +157,59 @@ class DateFormatDialog(QDialog):
         self.preset_list.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.preset_list.setUniformItemSizes(True)
         self.preset_list.setWrapping(False)
-        for label, pattern in DATE_FORMAT_PRESETS:
+        presets = get_date_format_presets()
+        for label, pattern in presets:
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, pattern)
             self.preset_list.addItem(item)
         self.preset_list.verticalScrollBar().setSingleStep(24)
-        self.preset_list.setCurrentRow(0)
+        matched_preset_row = next(
+            (
+                idx
+                for idx, (_lbl, pat) in enumerate(presets)
+                if pat == self._user_config.date_dialog_target_format
+            ),
+            -1,
+        )
+        if matched_preset_row >= 0:
+            self.preset_list.setCurrentRow(matched_preset_row)
         tgt_layout.addWidget(self.preset_list, 1)
 
         code_form = QFormLayout()
         self.target_format_edit = QLineEdit(tgt_group)
-        self.target_format_edit.setText("TT.MM.JJJJ")
+        self.target_format_edit.setText(self._user_config.date_dialog_target_format)
         self.target_format_edit.setPlaceholderText(
-            "z. B. TT.MM.JJJJ, JJJJ-MM-TT, TT.MM.JJJJ HH:MM:SS, %d.%m.%Y"
+            t("dialogs.date_format.format_code_placeholder")
         )
-        code_form.addRow("Formatcode:", self.target_format_edit)
+        code_form.addRow(t("dialogs.date_format.format_code"), self.target_format_edit)
 
         self.locale_combo = QComboBox(tgt_group)
-        self.locale_combo.addItem("Deutsch (Januar, März, Dez)", "de")
-        self.locale_combo.addItem("Englisch (January, Mar, Dec)", "en")
-        code_form.addRow("Monatsnamen:", self.locale_combo)
+        self.locale_combo.addItem(t("common.date_locales.de"), "de")
+        self.locale_combo.addItem(t("common.date_locales.en"), "en")
+        loc_idx = self.locale_combo.findData(self._user_config.date_dialog_locale)
+        if loc_idx >= 0:
+            self.locale_combo.setCurrentIndex(loc_idx)
+        code_form.addRow(t("dialogs.date_format.month_names"), self.locale_combo)
         tgt_layout.addLayout(code_form)
 
         left_layout.addWidget(tgt_group, 1)
 
         # Options: keep unparsed & overwrite vs new column
-        opt_group = QGroupBox("Optionen", left_widget)
+        opt_group = QGroupBox(t("dialogs.date_format.group_options"), left_widget)
         opt_layout = QVBoxLayout(opt_group)
 
         self.keep_unparsed_check = QCheckBox(
-            "Nicht erkannte Texte unverändert lassen (empfohlen)", opt_group
+            t("dialogs.date_format.keep_unparsed"), opt_group
         )
         self.keep_unparsed_check.setChecked(True)
         opt_layout.addWidget(self.keep_unparsed_check)
 
         mode_row = QHBoxLayout()
-        self.in_place_radio = QRadioButton("Spalte überschreiben", opt_group)
-        self.new_col_radio = QRadioButton("Neue Spalte:", opt_group)
+        self.in_place_radio = QRadioButton(t("dialogs.date_format.overwrite_col"), opt_group)
+        self.new_col_radio = QRadioButton(t("dialogs.date_format.new_col"), opt_group)
         self.in_place_radio.setChecked(True)
         self.new_col_name_edit = QLineEdit(opt_group)
-        self.new_col_name_edit.setPlaceholderText("Optionaler Spaltenname")
+        self.new_col_name_edit.setPlaceholderText(t("dialogs.date_format.new_col_placeholder"))
         self.new_col_name_edit.setEnabled(False)
         mode_row.addWidget(self.in_place_radio)
         mode_row.addWidget(self.new_col_radio)
@@ -202,13 +225,15 @@ class DateFormatDialog(QDialog):
         right_layout.setContentsMargins(6, 0, 0, 0)
 
         self.preview_info_label = QLabel(
-            "<b>Live-Vorschau (bis zu 20 Beispielwerte):</b>", right_widget
+            t("dialogs.date_format.preview_initial"), right_widget
         )
         right_layout.addWidget(self.preview_info_label)
 
         self.preview_table = QTableWidget(right_widget)
         self.preview_table.setColumnCount(2)
-        self.preview_table.setHorizontalHeaderLabels(["Original", "Formatiert"])
+        self.preview_table.setHorizontalHeaderLabels(
+            [t("common.original"), t("dialogs.date_format.col_formatted")]
+        )
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setWordWrap(False)
@@ -237,10 +262,10 @@ class DateFormatDialog(QDialog):
         )
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Anwenden")
+            ok_btn.setText(t("common.apply"))
         cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_btn is not None:
-            cancel_btn.setText("Abbrechen")
+            cancel_btn.setText(t("common.cancel"))
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -316,13 +341,13 @@ class DateFormatDialog(QDialog):
         try:
             pairs = self._engine.preview_date_conversion(cfg, max_samples=20)
         except Exception as exc:  # noqa: BLE001
-            self.preview_info_label.setText(f"<b>Vorschau-Hinweis:</b> {exc}")
+            self.preview_info_label.setText(t("dialogs.date_format.preview_error", error=exc))
             self.preview_table.setRowCount(0)
             return
 
         changed = sum(1 for orig, conv in pairs if str(orig) != str(conv))
         self.preview_info_label.setText(
-            f"<b>Live-Vorschau:</b> {changed} von {len(pairs)} Beispielen geändert"
+            t("dialogs.date_format.preview_changed", changed=changed, total=len(pairs))
         )
         self.preview_table.setRowCount(len(pairs))
         bold_font = QFont(self.preview_table.font())
@@ -341,13 +366,17 @@ class DateFormatDialog(QDialog):
     def _validate_and_accept(self) -> None:
         cfg = self.get_config()
         if not cfg.col_ids:
-            QMessageBox.warning(self, "Keine Spalte", "Bitte wählen Sie mindestens eine Spalte.")
+            QMessageBox.warning(
+                self,
+                t("dialogs.date_format.no_col_title"),
+                t("dialogs.date_format.no_col_msg"),
+            )
             return
         if cfg.source_mode == "custom" and not cfg.custom_source_format:
             QMessageBox.warning(
                 self,
-                "Quellmuster fehlt",
-                "Bitte geben Sie ein eigenes Quellformat an (z. B. TT.MM.JJJJ).",
+                t("dialogs.date_format.missing_pattern_title"),
+                t("dialogs.date_format.missing_pattern_msg"),
             )
             return
         self.accept()

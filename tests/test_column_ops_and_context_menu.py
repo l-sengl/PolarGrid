@@ -266,9 +266,12 @@ def test_smart_menu_enter_and_click_executes_last_used_default(qtbot) -> None:
 
     # Clicking directly on the parent submenu action triggers default callback
     rect = menu.actionGeometry(sub.menuAction())
+    local_pos = rect.center().toPointF()
+    global_pos = menu.mapToGlobal(rect.center()).toPointF()
     click_evt = QMouseEvent(
         QMouseEvent.Type.MouseButtonRelease,
-        rect.center().toPointF(),
+        local_pos,
+        global_pos,
         Qt.MouseButton.LeftButton,
         Qt.MouseButton.LeftButton,
         Qt.KeyboardModifier.NoModifier,

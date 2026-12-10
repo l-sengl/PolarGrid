@@ -25,6 +25,7 @@ from csv_editor.engine.types import (
     SortSpec,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 RECIPE_SCHEMA_VERSION: int = 1
 
@@ -83,7 +84,7 @@ class Recipe:
     """Complete reproducible CSV pipeline (import -> steps -> export)."""
 
     version: int = RECIPE_SCHEMA_VERSION
-    name: str = "Unbenanntes Rezept"
+    name: str = field(default_factory=lambda: t("engine.recipe.untitled"))
     created_at: str = field(
         default_factory=lambda: datetime.datetime.now().isoformat(timespec="seconds")
     )
@@ -112,7 +113,7 @@ class Recipe:
         raw_steps = data.get("steps", [])
         return cls(
             version=ver,
-            name=str(data.get("name", "Unbenanntes Rezept")),
+            name=str(data.get("name", t("engine.recipe.untitled"))),
             created_at=str(
                 data.get(
                     "created_at",
@@ -149,7 +150,7 @@ def _resolve_col_id(columns: tuple[Any, ...], name_or_id: str) -> str:
     for c in columns:
         if c.col_id == name_or_id:
             return str(c.col_id)
-    raise KeyError(f"Spalte '{name_or_id}' nicht in der Zieldatei gefunden.")
+    raise KeyError(t("engine.recipe.col_not_found", col=name_or_id))
 
 
 class RecipeRunner:
@@ -206,12 +207,13 @@ class RecipeRunner:
                 import_date_target_format=str(
                     imp.get("import_date_target_format", "YYYY-MM-DD")
                 ),
+                trim_whitespace=bool(imp.get("trim_whitespace", False)),
             )
-            progress(0, f"Importiere {in_path.name}...")
+            progress(0, t("engine.recipe.importing", name=in_path.name))
             engine.load_csv(
                 import_cfg,
                 cancel=cancel_token,
-                progress=_stage_progress(0, "Import"),
+                progress=_stage_progress(0, t("engine.recipe.stage_import")),
             )
 
             # 2. Execute enabled steps sequentially
@@ -238,9 +240,9 @@ class RecipeRunner:
                 export_cfg,
                 only_visible=only_visible,
                 cancel=cancel_token,
-                progress=_stage_progress(total_stages - 1, "Export"),
+                progress=_stage_progress(total_stages - 1, t("engine.recipe.stage_export")),
             )
-            progress(100, f"Vorlage abgeschlossen → {out_path.name}")
+            progress(100, t("engine.recipe.done", name=out_path.name))
             return out_path
         finally:
             engine.close()
@@ -374,6 +376,7 @@ class RecipeRunner:
                 max_splits=int(p.get("max_splits", 0)),
                 cancel=cancel,
                 progress=progress,
+                trim_whitespace=bool(p.get("trim_whitespace", False)),
             )
 
         elif kind == "mojibake_repair":
@@ -450,6 +453,7 @@ class RecipeRunner:
                 col_ids=col_ids,
                 cancel=cancel,
                 progress=progress,
+                copy_only=bool(p.get("copy_only", False)),
             )
 
         elif kind in ("formula_column", "expression_column"):
@@ -489,6 +493,7 @@ def format_recipe_as_prompt(recipe: Recipe) -> str:
     imp_header = imp.get("has_header", True)
     imp_skip = imp.get("skip_rows", 0)
     imp_text = imp.get("all_as_text", True)
+    imp_trim = bool(imp.get("trim_whitespace", False))
 
     exp_enc = exp.get("encoding", "utf-8")
     exp_delim = exp.get("delimiter", imp_delim)
@@ -497,18 +502,29 @@ def format_recipe_as_prompt(recipe: Recipe) -> str:
     exp_header = exp.get("include_header", True)
 
     lines: list[str] = [
-        f"# CSV-Pipeline-Spezifikation: {recipe.name}",
+        t("engine.recipe.prompt_title", name=recipe.name),
         "",
-        "## Import-Einstellungen",
-        f"- Encoding: `{imp_enc}` | Trennzeichen: `{imp_delim}` | Quote: `{imp_quote}`",
-        f"- Zeilenende: `{imp_eol}` | Header: `{imp_header}` | Skip-Rows: `{imp_skip}` "
-        f"| Alles als Text: `{imp_text}`",
+        t("engine.recipe.prompt_import_heading"),
+        t(
+            "engine.recipe.prompt_import_line1",
+            encoding=imp_enc,
+            delimiter=imp_delim,
+            quote=imp_quote,
+        ),
+        t(
+            "engine.recipe.prompt_import_line2",
+            eol=imp_eol,
+            header=imp_header,
+            skip=imp_skip,
+            all_text=imp_text,
+            trim=imp_trim,
+        ),
         "",
-        f"## Aktive Transformationsschritte ({len(active_steps)})",
+        t("engine.recipe.prompt_steps_heading", count=len(active_steps)),
     ]
 
     if not active_steps:
-        lines.append("- *(Keine Transformationsschritte aktiv)*")
+        lines.append(t("engine.recipe.prompt_no_steps"))
     else:
         for idx, step in enumerate(active_steps, start=1):
             lines.append(f"{idx}. **{step.label}** (`{step.kind}`)")
@@ -516,11 +532,17 @@ def format_recipe_as_prompt(recipe: Recipe) -> str:
     lines.extend(
         [
             "",
-            "## Export-Einstellungen",
-            f"- Encoding: `{exp_enc}` | Trennzeichen: `{exp_delim}` | Quote: `{exp_quote}` "
-            f"| Zeilenende: `{exp_eol!r}` | Header: `{exp_header}`",
+            t("engine.recipe.prompt_export_heading"),
+            t(
+                "engine.recipe.prompt_export_line",
+                encoding=exp_enc,
+                delimiter=exp_delim,
+                quote=exp_quote,
+                eol=exp_eol,
+                header=exp_header,
+            ),
             "",
-            "## Maschinenlesbares Rezept-JSON",
+            t("engine.recipe.prompt_json_heading"),
             "```json",
             recipe.to_json(),
             "```",

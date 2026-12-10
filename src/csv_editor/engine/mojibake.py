@@ -24,6 +24,7 @@ from csv_editor.engine.types import (
     TableSnapshot,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 if TYPE_CHECKING:
     from csv_editor.engine.csv_engine import CsvEngine
@@ -40,6 +41,15 @@ CHARSET_PRESET_LABELS: dict[str, str] = {
     "fr": "Französisch (éèêëàâçùûüîïôœæ…)",
     "es": "Spanisch (áéíóúüñ¿¡…)",
 }
+
+
+def get_charset_preset_labels() -> dict[str, str]:
+    """Return localized display labels for the target charset presets."""
+    return {
+        "de": t("engine.mojibake.charset_de"),
+        "fr": t("engine.mojibake.charset_fr"),
+        "es": t("engine.mojibake.charset_es"),
+    }
 
 SUPPORTED_ENCODINGS: tuple[str, ...] = (
     "cp1252",
@@ -241,8 +251,8 @@ def _format_candidate_label(encode_as: str, decode_as: str, passes: int) -> str:
     enc_lbl = _ENCODING_LABELS.get(encode_as, encode_as)
     dec_lbl = _ENCODING_LABELS.get(decode_as, decode_as)
     if passes > 1:
-        return f"{dec_lbl} fälschlich als {enc_lbl} ({passes}× Doppel-Mojibake)"
-    return f"{dec_lbl} fälschlich als {enc_lbl} gelesen"
+        return t("engine.mojibake.candidate_double", dec=dec_lbl, enc=enc_lbl, passes=passes)
+    return t("engine.mojibake.candidate_single", dec=dec_lbl, enc=enc_lbl)
 
 
 def detect_mojibake_candidates(
@@ -514,7 +524,7 @@ def repair_column_mojibake_op(
     processed_cols = 0
     total_changed = 0
 
-    progress(0, "Repariere Encoding / Mojibake...")
+    progress(0, t("engine.mojibake.repairing"))
 
     for col in snapshot.columns:
         if col.col_id not in target_set_ids:
@@ -642,7 +652,12 @@ def repair_column_mojibake_op(
                     )
                     progress(
                         overall_pct,
-                        f"Repariere '{col.name}' (Batch {b_idx + 1}/{num_batches})...",
+                        t(
+                            "engine.mojibake.batch_progress",
+                            col=col.name,
+                            batch=b_idx + 1,
+                            total=num_batches,
+                        ),
                     )
 
         repaired_col = ColumnRef(
@@ -667,5 +682,5 @@ def repair_column_mojibake_op(
 
         processed_cols += 1
 
-    progress(100, f"Encoding-Reparatur abgeschlossen ({total_changed:,} Zellen geändert).")
+    progress(100, t("engine.mojibake.done", changed=total_changed))
     return tuple(updated_cols), cur_overlay, total_changed

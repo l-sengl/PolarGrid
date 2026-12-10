@@ -25,6 +25,7 @@ import pyarrow as pa
 
 from csv_editor.engine.dates import (
     apply_date_conversion_op,
+    build_date_series_fn,
     preview_date_conversion_from_snapshot,
 )
 from csv_editor.engine.exporter import (
@@ -66,9 +67,12 @@ from csv_editor.engine.operations import (
     delete_filtered_rows_op,
     distinct_column_sample_op,
     find_next_op,
+    get_regex_fallback_warning,
     replace_all_op,
+    replace_in_selection_op,
     split_text_to_columns_op,
     transform_text_op,
+    validate_regex_pattern,
 )
 from csv_editor.engine.overlay import (
     EditOverlay,
@@ -104,11 +108,63 @@ from csv_editor.engine.types import (
     TextTransformMode,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
 csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
 
 _ROW_ID_SCHEMA = pa.schema([pa.field("row_id", pa.uint32())])
+
+
+def _build_number_series_fn(src_vals: list[Any]) -> Any:
+    """`fn(k)` continuing a numeric series (single value: +1; 2+: constant linear step).
+
+    Strings with leading zeros (`"00123"`) keep their width (`"00124"`).
+    """
+    if not src_vals:
+        return None
+    parsed = [_try_parse_float(v) for v in src_vals]
+    if any(x is None for x in parsed):
+        return None
+    nums = [float(x) for x in parsed if x is not None]
+    if len(nums) == 1:
+        step_val = 1.0
+    else:
+        step_val = nums[1] - nums[0]
+        for i in range(2, len(nums)):
+            if not math.isclose(nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-9):
+                return None
+    all_ints = all(x.is_integer() for x in nums) and step_val.is_integer()
+    width = 0
+    if (
+        all_ints
+        and all(
+            isinstance(v, str) and len(v.strip()) >= 2 and v.strip().isdigit()
+            and v.strip().startswith("0")
+            for v in src_vals
+        )
+    ):
+        width = len(src_vals[0].strip())
+    base = nums[0]
+
+    def _fn(k: int) -> Any:
+        val = base + k * step_val
+        if all_ints:
+            iv = int(round(val))
+            return str(iv).zfill(width) if width and iv >= 0 else (
+                str(iv) if width else iv
+            )
+        return round(val, 10)
+
+    return _fn
+
+
+def _build_series_fn(src_vals: list[Any]) -> Any:
+    """Detect a date or number series in the fill source values (None = plain copy)."""
+    fn = build_date_series_fn(src_vals)
+    if fn is not None:
+        return fn
+    return _build_number_series_fn(src_vals)
 
 
 class CsvEngine:
@@ -135,7 +191,7 @@ class CsvEngine:
         self._formulas: dict[int, dict[str, dict[int, str]]] = {0: {}}
         self._next_overlay_version: int = 1
         self._next_inserted_row_idx: int = 0
-        self._recipe_source_name: str = "Unbenanntes Rezept"
+        self._recipe_source_name: str = t("engine.recipe.untitled")
         self._recipe_import_config: dict[str, Any] = {}
         self._recipe_export_config: dict[str, Any] = {}
         self._recipe_steps_by_snap: dict[int, tuple[RecipeStep, ...]] = {}
@@ -338,7 +394,7 @@ class CsvEngine:
             self._next_overlay_version = 1
             self._next_inserted_row_idx = 0
             self._current_snapshot = snapshot
-            self._recipe_source_name = f"Rezept ({Path(cfg.path).stem})"
+            self._recipe_source_name = t("engine.recipe.named", stem=Path(cfg.path).stem)
             self._recipe_import_config = {
                 "encoding": cfg.encoding,
                 "delimiter": cfg.delimiter,
@@ -349,7 +405,59 @@ class CsvEngine:
                 "all_as_text": cfg.all_as_text,
                 "column_types": {str(k): v for k, v in cfg.column_types.items()},
                 "import_date_target_format": cfg.import_date_target_format,
+                "trim_whitespace": cfg.trim_whitespace,
             }
+            self._recipe_export_config = {}
+            self._recipe_steps_by_snap = {id(snapshot): ()}
+            self._gc_temp_store()
+            return snapshot
+
+    def new_document(
+        self,
+        columns: list[str] | None = None,
+        initial_rows: int = 0,
+    ) -> TableSnapshot:
+        """Create a fresh writable empty TableSnapshot and release all previous document state."""
+        if initial_rows < 0:
+            raise ValueError(f"initial_rows must be >= 0, got {initial_rows}")
+
+        with self._lock:
+            col_refs: list[ColumnRef] = []
+            if columns is not None:
+                for raw_name in columns:
+                    col_id = f"col_{uuid.uuid4().hex[:12]}"
+                    col_refs.append(
+                        ColumnRef(
+                            col_id=col_id,
+                            name=str(raw_name),
+                            ipc_path=None,
+                            physical_name=col_id,
+                            dtype=pl.String(),
+                        )
+                    )
+
+            snapshot = TableSnapshot(
+                description=t("engine.csv_engine.new_csv"),
+                physical_row_count=initial_rows,
+                columns=tuple(col_refs),
+                base_row_ids_path=None,
+                total_rows=initial_rows,
+                view_row_ids_path=None,
+                visible_rows=initial_rows,
+                active_filters=(),
+                active_sorts=(),
+                overlay_version=0,
+            )
+
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self._overlays = {0: EditOverlay()}
+            self._formulas = {0: {}}
+            self._next_overlay_version = 1
+            self._next_inserted_row_idx = 0
+            self._current_snapshot = snapshot
+            self._recipe_source_name = t("engine.recipe.untitled")
+            self._recipe_import_config = {}
             self._recipe_export_config = {}
             self._recipe_steps_by_snap = {id(snapshot): ()}
             self._gc_temp_store()
@@ -619,7 +727,7 @@ class CsvEngine:
                 pos += n
                 if progress is not None and total_rows > BATCH_SIZE:
                     pct = min(95, int((pos * 95) // expected_total))
-                    progress(pct, f"Erweitere Zeilenindex ({pct} %)...")
+                    progress(pct, t("engine.csv_engine.extending_row_index", pct=pct))
             if not inserted:
                 yield new_ids
 
@@ -627,12 +735,13 @@ class CsvEngine:
 
     @staticmethod
     def _next_default_column_name(existing_names: set[str], target_1based_idx: int) -> str:
-        """Return a collision-free default column name like `Spalte_4`."""
+        """Return a collision-free default column name like `Spalte_4` / `Column_4`."""
+        prefix = t("common.column_prefix")
         n = max(1, target_1based_idx)
-        candidate = f"Spalte_{n}"
+        candidate = f"{prefix}_{n}"
         while candidate in existing_names:
             n += 1
-            candidate = f"Spalte_{n}"
+            candidate = f"{prefix}_{n}"
         return candidate
 
     def _materialize_extra_columns(
@@ -665,7 +774,7 @@ class CsvEngine:
                 RecipeStep(
                     kind="insert_column",
                     params={"at_idx": col_idx, "name": col_name},
-                    label=f'Spalte einfügen: "{col_name}"',
+                    label=t("engine.csv_engine.insert_col_label", name=col_name),
                 )
             )
         return cols, steps
@@ -779,8 +888,16 @@ class CsvEngine:
         phys_mask: np.ndarray | None,
         cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress,
+        series_fn: Any = None,
     ) -> tuple[ColumnRef, EditOverlay]:
-        """Stream-write a filled column directly into a new sidecar `.arrow` file."""
+        """Stream-write a filled column directly into a new sidecar `.arrow` file.
+
+        With `series_fn(row) -> value` (identity row mapping only: physical id == visual
+        row) the contiguous target range is filled with a number/date series instead of
+        the constant `fill_value`, batch by batch (bounded RAM).
+        """
+        if series_fn is not None and contiguous_range is not None:
+            fill_value = series_fn(contiguous_range[0])
         col_edits = overlay.get(col_ref.col_id) or {}
         edits_by_batch: dict[int, list[tuple[int, Any]]] = {}
         for pid, val in col_edits.items():
@@ -795,6 +912,8 @@ class CsvEngine:
 
         base_arrow_type = _polars_to_arrow_type(col_ref.dtype)
         sample_vals: list[Any] = [fill_value]
+        if series_fn is not None and contiguous_range is not None:
+            sample_vals.append(series_fn(max(contiguous_range[0], contiguous_range[1] - 1)))
         for bucket in edits_by_batch.values():
             for _, v in bucket:
                 sample_vals.append(v)
@@ -832,10 +951,20 @@ class CsvEngine:
                     and contiguous_range[0] <= b_start
                     and contiguous_range[1] >= b_end
                 ):
-                    arr = pa.array([coerced_fill] * expected_rows, type=target_arrow_type)
+                    if series_fn is not None:
+                        fast_vals = [
+                            _coerce_for_arrow(series_fn(p), target_arrow_type)
+                            for p in range(b_start, b_end)
+                        ]
+                    else:
+                        fast_vals = [coerced_fill] * expected_rows
+                    arr = pa.array(fast_vals, type=target_arrow_type)
                     writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
                     pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
-                    progress(pct, f"Fülle Spalte '{col_ref.name}' ({pct} %)...")
+                    progress(
+                        pct,
+                        t("engine.csv_engine.fill_col_progress", col=col_ref.name, pct=pct),
+                    )
                     continue
 
                 if (
@@ -868,7 +997,11 @@ class CsvEngine:
                     ov_end = min(b_end, contiguous_range[1])
                     if ov_start < ov_end:
                         for off in range(ov_start - b_start, ov_end - b_start):
-                            values[off] = coerced_fill
+                            values[off] = (
+                                _coerce_for_arrow(series_fn(b_start + off), target_arrow_type)
+                                if series_fn is not None
+                                else coerced_fill
+                            )
                 elif phys_mask is not None:
                     sub_mask = phys_mask[b_start:b_end]
                     if np.any(sub_mask):
@@ -878,7 +1011,7 @@ class CsvEngine:
                 arr = pa.array(values, type=target_arrow_type)
                 writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
                 pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
-                progress(pct, f"Fülle Spalte '{col_ref.name}' ({pct} %)...")
+                progress(pct, t("engine.csv_engine.fill_col_progress", col=col_ref.name, pct=pct))
 
         new_col_ref = replace(
             col_ref,
@@ -953,10 +1086,15 @@ class CsvEngine:
                 threshold=OVERLAY_PROMOTION_THRESHOLD,
             )
 
+            effective_desc = (
+                t("engine.csv_engine.edit_cells")
+                if description == "Zellen bearbeiten"
+                else description
+            )
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description=description,
+                description=effective_desc,
                 columns=new_cols,
                 overlay_version=new_ver,
             )
@@ -1011,7 +1149,7 @@ class CsvEngine:
             if not edits and extra_cols <= 0 and extra_rows <= 0:
                 return snapshot
 
-            progress(0, "Materialisiere Arbeitsbereich...")
+            progress(0, t("engine.csv_engine.materializing_workspace"))
             cols, col_steps = self._materialize_extra_columns(snapshot, needed_cols)
 
             created_row_paths: list[Path] = []
@@ -1099,10 +1237,15 @@ class CsvEngine:
                     if (edits_by_col or new_formulas is not None)
                     else snapshot.overlay_version
                 )
-                progress(100, "Zellen aktualisiert.")
+                effective_desc = (
+                    t("engine.csv_engine.edit_cells")
+                    if description == "Zellen bearbeiten"
+                    else description
+                )
+                progress(100, t("engine.csv_engine.cells_updated"))
                 new_snap = replace(
                     expanded_snap,
-                    description=description,
+                    description=effective_desc,
                     columns=final_cols,
                     overlay_version=new_ver,
                 )
@@ -1185,13 +1328,13 @@ class CsvEngine:
                     edits,
                     target_min_rows=needed_rows,
                     target_min_cols=needed_cols,
-                    description="Auswahl füllen",
+                    description=t("engine.csv_engine.fill_selection"),
                     cancel=cancel,
                     progress=progress,
                 )
 
             # Large / formula rectangular fill extending into phantom cols/rows in 1 Undo step
-            progress(0, "Fülle Auswahl...")
+            progress(0, t("engine.csv_engine.filling_selection"))
             cols, col_steps = self._materialize_extra_columns(snapshot, needed_cols)
             created_row_paths: list[Path] = []
             new_base_path, new_view_path, _appended_pids = self._materialize_extra_rows(
@@ -1289,7 +1432,7 @@ class CsvEngine:
                 seen.add(cid)
                 unique_col_ids.append(cid)
 
-        progress(0, "Fülle Auswahl...")
+        progress(0, t("engine.csv_engine.filling_selection"))
         cur_overlay = self._get_overlay_for(snapshot)
         cur_formulas = self._get_formulas_for(snapshot)
         new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
@@ -1505,11 +1648,11 @@ class CsvEngine:
             progress=progress,
         )
 
-        progress(100, "Auswahl gefüllt.")
+        progress(100, t("engine.csv_engine.selection_filled"))
         new_ver = self._alloc_overlay_version()
         new_snap = replace(
             snapshot,
-            description="Auswahl füllen",
+            description=t("engine.csv_engine.fill_selection"),
             columns=final_cols,
             overlay_version=new_ver,
         )
@@ -1601,7 +1744,9 @@ class CsvEngine:
                 )
 
                 pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
-                progress(pct, f"Auto-Fill '{col_ref.name}' ({pct} %)...")
+                progress(
+                    pct, t("engine.csv_engine.autofill_col_progress", col=col_ref.name, pct=pct)
+                )
         except BaseException:
             if writer is not None:
                 writer.abort()
@@ -1628,8 +1773,13 @@ class CsvEngine:
         col_ids: list[str],
         cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress,
+        copy_only: bool = False,
     ) -> TableSnapshot:
-        """Calc-style fill handle operation (constants, numeric series, or vectorized formulas)."""
+        """Calc-style fill handle operation (constants, number/date series, or formulas).
+
+        With `copy_only=True` (Ctrl + drag) number/date series detection is skipped and
+        the source values are copied / repeated unchanged.
+        """
         with self._lock:
             orig_snapshot = self.current_snapshot
             s_start, s_stop, s_step = source_rows.indices(orig_snapshot.visible_rows)
@@ -1693,7 +1843,7 @@ class CsvEngine:
                         seen.add(cid)
                         unique_col_ids.append(cid)
 
-                progress(0, "Auto-Fill läuft...")
+                progress(0, t("engine.csv_engine.autofill_running"))
                 cur_overlay = self._get_overlay_for(snapshot)
                 cur_formulas = self._get_formulas_for(snapshot)
                 new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
@@ -1846,33 +1996,47 @@ class CsvEngine:
                         cur_overlay = cur_overlay.with_edits({cid: col_updates})
                         continue
 
-                    # 2. Check for linear numeric series (len(src_vals) >= 2)
-                    linear_series: tuple[float, float, bool] | None = None
-                    if len(src_vals) >= 2:
-                        parsed_nums = [_try_parse_float(v) for v in src_vals]
-                        if all(x is not None for x in parsed_nums):
-                            nums = [float(x) for x in parsed_nums if x is not None]
-                            step_val = nums[1] - nums[0]
-                            if all(
-                                math.isclose(
-                                    nums[i] - nums[i - 1], step_val, rel_tol=1e-9, abs_tol=1e-9
-                                )
-                                for i in range(2, len(nums))
-                            ):
-                                all_ints = (
-                                    all(x.is_integer() for x in nums) and step_val.is_integer()
-                                )
-                                linear_series = (nums[0], step_val, all_ints)
+                    # 2. Number / date series (Phase 23; skipped for Ctrl + drag copy)
+                    series_base_fn = None if copy_only else _build_series_fn(src_vals)
+                    if series_base_fn is not None:
+                        src0 = src_vrows[0]
 
-                    if linear_series is not None:
-                        base_num, step_val, all_ints = linear_series
+                        def series_fn(vrow: int, _f=series_base_fn, _s0=src0) -> Any:
+                            return _f(vrow - _s0)
+
+                        if (
+                            snapshot.physical_row_count > 0
+                            and row_ids_path is None
+                            and t_step == 1
+                            and t_stop <= snapshot.physical_row_count
+                            and target_count + cur_overlay.col_edit_count(cid)
+                            > OVERLAY_PROMOTION_THRESHOLD
+                        ):
+                            new_ref, cur_overlay = self._stream_fill_column_to_sidecar(
+                                col_ref=col_ref,
+                                physical_row_count=snapshot.physical_row_count,
+                                overlay=cur_overlay,
+                                fill_value=None,
+                                contiguous_range=(t_start, t_stop),
+                                phys_mask=None,
+                                cancel=cancel,
+                                progress=progress,
+                                series_fn=series_fn,
+                            )
+                            updated_cols[c_idx] = new_ref
+                            new_formulas.pop(cid, None)
+                            continue
+
                         tgt_vlist = list(tgt_vrows_range)
                         tgt_pids = self._resolve_visual_rows(snapshot, tgt_vlist)
                         col_updates = {}
                         fmap_existing = new_formulas.get(cid)
-                        for vrow, pid in zip(tgt_vlist, tgt_pids, strict=True):
-                            val_f = base_num + (vrow - src_vrows[0]) * step_val
-                            col_updates[pid] = int(round(val_f)) if all_ints else val_f
+                        for idx_r, (vrow, pid) in enumerate(
+                            zip(tgt_vlist, tgt_pids, strict=True)
+                        ):
+                            if (idx_r & 1023) == 0 and cancel is not None:
+                                cancel.raise_if_cancelled()
+                            col_updates[pid] = series_fn(vrow)
                             if fmap_existing is not None:
                                 fmap_existing.pop(pid, None)
                         if fmap_existing is not None and not fmap_existing:
@@ -1953,15 +2117,16 @@ class CsvEngine:
                         "target_step": t_step,
                         "fill_to_end": bool(t_stop == snapshot.visible_rows and t_step == 1),
                         "source_formulas": src_formula_map,
+                        "copy_only": bool(copy_only),
                     },
-                    label=f"Auto-Fill ({', '.join(col_names[:3])})",
+                    label=t("engine.csv_engine.autofill_label", cols=", ".join(col_names[:3])),
                 )
 
-                progress(100, "Auto-Fill abgeschlossen.")
+                progress(100, t("engine.csv_engine.autofill_done"))
                 new_ver = self._alloc_overlay_version()
                 new_snap = replace(
                     snapshot,
-                    description="Auto-Fill",
+                    description=t("engine.csv_engine.autofill_desc"),
                     columns=final_cols,
                     overlay_version=new_ver,
                 )
@@ -2006,7 +2171,7 @@ class CsvEngine:
             needed_cols = max(len(snapshot.columns), start_c + max_width)
             cols, col_steps = self._materialize_extra_columns(snapshot, needed_cols)
 
-            progress(5, f"Füge {len(parsed_rows):,} Zeile(n) ein...")
+            progress(5, t("engine.csv_engine.pasting_start", count=len(parsed_rows)))
 
             # Auto-grow table if paste extends past the current visible_rows
             needed_end = start_r + len(parsed_rows)
@@ -2054,7 +2219,12 @@ class CsvEngine:
                             cancel.raise_if_cancelled()
                         pct = 10 + int((row_offset * 70) // max(total_paste_rows, 1))
                         progress(
-                            pct, f"Füge ein ({row_offset:,} / {total_paste_rows:,} Zeilen)..."
+                            pct,
+                            t(
+                                "engine.csv_engine.pasting_progress",
+                                offset=row_offset,
+                                total=total_paste_rows,
+                            ),
                         )
                     pid = target_pids[row_offset]
                     max_c = min(len(row_vals), num_cols - start_c)
@@ -2084,11 +2254,11 @@ class CsvEngine:
                     progress=progress,
                 )
 
-                progress(100, f"{total_paste_rows:,} Zeile(n) eingefügt.")
+                progress(100, t("engine.csv_engine.pasting_done", count=total_paste_rows))
                 new_ver = self._alloc_overlay_version()
                 new_snap = replace(
                     snapshot,
-                    description="Einfügen (TSV)",
+                    description=t("engine.csv_engine.paste_tsv"),
                     columns=new_cols,
                     base_row_ids_path=new_base_path,
                     total_rows=new_total_rows,
@@ -2146,7 +2316,7 @@ class CsvEngine:
 
             new_snap = replace(
                 snapshot,
-                description=f"{count} Zeile(n) einfügen",
+                description=t("engine.csv_engine.insert_rows_desc", count=count),
                 base_row_ids_path=new_base_path,
                 total_rows=snapshot.total_rows + count,
                 view_row_ids_path=new_view_path,
@@ -2195,7 +2365,7 @@ class CsvEngine:
                         cur_s, cur_e = s, e
                 merged_intervals.append((cur_s, cur_e))
 
-            progress(0, "Lösche ausgewählte Zeilen...")
+            progress(0, t("engine.csv_engine.deleting_selected_rows"))
 
             def _deleted_mask_for_chunk(chunk_start: int, chunk_len: int) -> np.ndarray:
                 mask = np.zeros(chunk_len, dtype=np.bool_)
@@ -2235,7 +2405,7 @@ class CsvEngine:
                             yield chunk[~del_mask]
                         pos += n
                         pct = min(99, int((pos * 100) // max(n_visible, 1)))
-                        progress(pct, f"Lösche Zeilen ({pct} %)...")
+                        progress(pct, t("engine.csv_engine.deleting_rows_pct", pct=pct))
 
                 new_base_path = self._write_row_id_chunks(_gen_base(), cancel=cancel)
                 if deleted_count == 0:
@@ -2267,7 +2437,7 @@ class CsvEngine:
                             yield chunk[~del_mask]
                         pos += n
                         pct = min(50, int((pos * 50) // max(n_visible, 1)))
-                        progress(pct, f"Aktualisiere Ansicht ({pct} %)...")
+                        progress(pct, t("engine.csv_engine.updating_view_pct", pct=pct))
 
                 new_view_path = self._write_row_id_chunks(_gen_view(), cancel=cancel)
                 if deleted_count == 0:
@@ -2297,7 +2467,7 @@ class CsvEngine:
                             yield chunk[keep_mask]
                         pos += n
                         pct = 50 + min(49, int((pos * 49) // max(snapshot.total_rows, 1)))
-                        progress(pct, f"Aktualisiere Zeilenindex ({pct} %)...")
+                        progress(pct, t("engine.csv_engine.updating_row_index_pct", pct=pct))
 
                 try:
                     new_base_path = self._write_row_id_chunks(_gen_filtered_base(), cancel=cancel)
@@ -2307,10 +2477,10 @@ class CsvEngine:
                 new_total = snapshot.total_rows - base_removed
                 new_visible = snapshot.visible_rows - deleted_count
 
-            progress(100, f"{deleted_count:,} Zeile(n) gelöscht.")
+            progress(100, t("engine.csv_engine.deleted_rows_done", count=deleted_count))
             new_snap = replace(
                 snapshot,
-                description=f"{deleted_count} Zeile(n) löschen",
+                description=t("engine.csv_engine.delete_rows_desc", count=deleted_count),
                 base_row_ids_path=new_base_path,
                 total_rows=new_total,
                 view_row_ids_path=new_view_path,
@@ -2337,13 +2507,13 @@ class CsvEngine:
 
             new_snap = replace(
                 snapshot,
-                description=f"Spalte umbenennen: {new_name}",
+                description=t("engine.csv_engine.rename_col_desc", name=new_name),
                 columns=tuple(new_cols),
             )
             step = RecipeStep(
                 kind="rename_column",
                 params={"old_name": old_name, "new_name": new_name},
-                label=f'Spalte umbenennen: "{old_name}" → "{new_name}"',
+                label=t("engine.csv_engine.rename_col_label", old=old_name, new=new_name),
             )
             return self._push_snapshot(new_snap, recipe_steps=[step])
 
@@ -2365,11 +2535,11 @@ class CsvEngine:
             step = RecipeStep(
                 kind="insert_column",
                 params={"at_idx": idx, "name": name},
-                label=f'Spalte einfügen: "{name}"',
+                label=t("engine.csv_engine.insert_col_label", name=name),
             )
             new_snap = replace(
                 snapshot,
-                description=f"Spalte einfügen: {name}",
+                description=t("engine.csv_engine.insert_col_desc", name=name),
                 columns=tuple(cols),
             )
             return self._push_snapshot(new_snap, recipe_steps=[step])
@@ -2391,7 +2561,7 @@ class CsvEngine:
             step = RecipeStep(
                 kind="drop_column",
                 params={"cols": removed_names},
-                label=f"Spalte(n) löschen: {', '.join(removed_names)}",
+                label=t("engine.csv_engine.delete_cols_label", names=", ".join(removed_names)),
             )
             cur_overlay = self._get_overlay_for(snapshot)
             cur_formulas = self._get_formulas_for(snapshot)
@@ -2400,7 +2570,7 @@ class CsvEngine:
             if new_overlay is cur_overlay and cleaned_formulas is None:
                 new_snap = replace(
                     snapshot,
-                    description=f"{removed_count} Spalte(n) löschen",
+                    description=t("engine.csv_engine.delete_cols_desc", count=removed_count),
                     columns=remaining,
                 )
                 return self._push_snapshot(new_snap, recipe_steps=[step])
@@ -2408,7 +2578,7 @@ class CsvEngine:
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description=f"{removed_count} Spalte(n) löschen",
+                description=t("engine.csv_engine.delete_cols_desc", count=removed_count),
                 columns=remaining,
                 overlay_version=new_ver,
             )
@@ -2444,11 +2614,14 @@ class CsvEngine:
             step = RecipeStep(
                 kind="reorder_columns",
                 params={"cols": ordered_names},
-                label=f"Spalten neu anordnen ({', '.join(ordered_names[:4])})",
+                label=t(
+                    "engine.csv_engine.reorder_cols_label",
+                    names=", ".join(ordered_names[:4]),
+                ),
             )
             new_snap = replace(
                 snapshot,
-                description="Spalten neu anordnen",
+                description=t("engine.csv_engine.reorder_cols_desc"),
                 columns=new_cols,
             )
             return self._push_snapshot(new_snap, recipe_steps=[step])
@@ -2534,11 +2707,15 @@ class CsvEngine:
                     "new_name": resolved_name,
                     "target_idx": insert_at,
                 },
-                label=f'Spalte duplizieren: "{src_col.name}" → "{resolved_name}"',
+                label=t(
+                    "engine.csv_engine.duplicate_col_label",
+                    src=src_col.name,
+                    dst=resolved_name,
+                ),
             )
             new_snap = replace(
                 snapshot,
-                description=f"Spalte duplizieren: {src_col.name}",
+                description=t("engine.csv_engine.duplicate_col_desc", src=src_col.name),
                 columns=tuple(cols),
                 overlay_version=new_ver,
             )
@@ -2621,12 +2798,12 @@ class CsvEngine:
         row_ids_path = self._active_row_ids_path(snapshot)
         is_identity_rows = row_ids_path is None and n_rows == snapshot.physical_row_count
         dir_labels = {
-            "up": "nach oben verschieben",
-            "down": "nach unten verschieben",
-            "left": "nach links verschieben",
-            "right": "nach rechts verschieben",
+            "up": t("engine.csv_engine.delete_cells_dir_up"),
+            "down": t("engine.csv_engine.delete_cells_dir_down"),
+            "left": t("engine.csv_engine.delete_cells_dir_left"),
+            "right": t("engine.csv_engine.delete_cells_dir_right"),
         }
-        desc = f"Zellen löschen ({dir_labels[direction]})"
+        desc = t("engine.csv_engine.delete_cells_desc", dir=dir_labels[direction])
 
         # ------------------------------------------------------------------
         # Vertical shift: up / down (affects only selected columns)
@@ -2817,7 +2994,10 @@ class CsvEngine:
                             writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
                             done_batches += 1
                             pct = min(99, int((done_batches * 100) // total_batches))
-                            progress(pct, f"Verschiebe Spalte '{col_ref.name}' ({pct} %)...")
+                            progress(
+                                pct,
+                                t("engine.csv_engine.shifting_col_pct", col=col_ref.name, pct=pct),
+                            )
 
                     new_cols_list[col_i] = replace(
                         col_ref,
@@ -2911,7 +3091,7 @@ class CsvEngine:
                     )
                 pos += chunk_len
                 pct = min(99, int(((pos - span_start) * 100) // total_span))
-                progress(pct, f"Verschiebe Zellen ({pct} %)...")
+                progress(pct, t("engine.csv_engine.shifting_cells_pct", pct=pct))
 
             with self._lock:
                 cleaned_formulas = self._drop_formulas_for_columns(
@@ -3001,7 +3181,7 @@ class CsvEngine:
                 )
             pos += chunk_len
             pct = min(99, int(((pos - start_row) * 100) // max(1, row_span)))
-            progress(pct, f"Verschiebe Zellen ({pct} %)...")
+            progress(pct, t("engine.csv_engine.shifting_cells_pct", pct=pct))
 
         with self._lock:
             cleaned_formulas = self._drop_formulas_for_columns(
@@ -3128,7 +3308,7 @@ class CsvEngine:
                                     // max(len(dst_col_ids) * num_batches, 1)
                                 ),
                             )
-                            progress(pct, f"Fülle nach rechts aus ({pct} %)...")
+                            progress(pct, t("engine.csv_engine.fill_right_pct", pct=pct))
                     except BaseException:
                         if writer is not None:
                             writer.abort()
@@ -3151,11 +3331,11 @@ class CsvEngine:
                 new_ver = self._alloc_overlay_version()
                 new_snap = replace(
                     snapshot,
-                    description="Nach rechts ausfüllen",
+                    description=t("engine.csv_engine.fill_right_desc"),
                     columns=tuple(updated_cols),
                     overlay_version=new_ver,
                 )
-                progress(100, "Nach rechts ausgefüllt.")
+                progress(100, t("engine.csv_engine.fill_right_done"))
                 return self._push_snapshot(new_snap, overlay=cur_overlay, formulas=new_formulas)
 
             # Standard chunked overlay path (+ automatic sidecar promotion if > 100k)
@@ -3188,7 +3368,7 @@ class CsvEngine:
                                 new_formulas[dst_cid].pop(pid, None)
                 done += len(chunk_vrows)
                 pct = min(90, int((done * 90) // max(target_count, 1)))
-                progress(pct, "Fülle nach rechts aus...")
+                progress(pct, t("engine.csv_engine.fill_right_running"))
 
             new_overlay = cur_overlay.with_edits(edits_by_col)
             new_cols, new_overlay = promote_oversized_columns(
@@ -3200,11 +3380,11 @@ class CsvEngine:
                 cancel=cancel,
                 progress=progress,
             )
-            progress(100, "Nach rechts ausgefüllt.")
+            progress(100, t("engine.csv_engine.fill_right_done"))
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description="Nach rechts ausfüllen",
+                description=t("engine.csv_engine.fill_right_desc"),
                 columns=new_cols,
                 overlay_version=new_ver,
             )
@@ -3213,6 +3393,16 @@ class CsvEngine:
     # ------------------------------------------------------------------
     # Filtering, Multi-Column Sorting, Search/Replace & Stats (Phase 4)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def validate_regex_pattern(pattern: str, case_sensitive: bool = False) -> str | None:
+        """Validate a regex pattern (Polars Rust regex first, Python `re` fallback)."""
+        return validate_regex_pattern(pattern, case_sensitive=case_sensitive)
+
+    @staticmethod
+    def get_regex_fallback_warning(pattern: str, case_sensitive: bool = False) -> str | None:
+        """Return a localized warning if `pattern` uses Python `re` fallback, else None."""
+        return get_regex_fallback_warning(pattern, case_sensitive=case_sensitive)
 
     def apply_filters_and_sort(
         self,
@@ -3250,12 +3440,20 @@ class CsvEngine:
                 for f in filters
             ]
             if ser_filters:
-                summary = ", ".join(
-                    f"{sf['col']} {sf['op']} {sf['value']!r}" for sf in ser_filters[:3]
-                )
-                label = f"Filter: {summary}"
+                def _fmt_filter(sf: dict[str, Any]) -> str:
+                    op = sf["op"]
+                    if op == "regex":
+                        cs = " [Aa]" if sf.get("case_sensitive") else ""
+                        return f"{sf['col']} =~ /{sf['value']}/{cs}"
+                    if op == "not_regex":
+                        cs = " [Aa]" if sf.get("case_sensitive") else ""
+                        return f"{sf['col']} !~ /{sf['value']}/{cs}"
+                    return f"{sf['col']} {op} {sf['value']!r}"
+
+                summary = ", ".join(_fmt_filter(sf) for sf in ser_filters[:3])
+                label = t("engine.csv_engine.filter_label", summary=summary)
             else:
-                label = "Alle Filter zurücksetzen"
+                label = t("engine.csv_engine.reset_filters_label")
             rec_steps.append(
                 RecipeStep(kind="filter", params={"filters": ser_filters}, label=label)
             )
@@ -3274,7 +3472,9 @@ class CsvEngine:
                 )
                 rec_steps.append(
                     RecipeStep(
-                        kind="sort", params={"sorts": ser_sorts}, label=f"Sortieren: {summary}"
+                        kind="sort",
+                        params={"sorts": ser_sorts},
+                        label=t("engine.csv_engine.sort_label", summary=summary),
                     )
                 )
         return self._push_snapshot(new_snap, recipe_steps=rec_steps)
@@ -3309,8 +3509,12 @@ class CsvEngine:
         regex: bool = False,
         case_sensitive: bool = False,
         cancel: CancelToken | None = None,
+        selection_blocks: list[tuple[slice, list[str]]] | None = None,
     ) -> tuple[int, str] | None:
-        """Find next matching (visual_row, col_id) starting at (start_row, start_col)."""
+        """Find next matching (visual_row, col_id) starting at (start_row, start_col).
+
+        With `selection_blocks` only the selected cells are searched.
+        """
         with self._pin_snapshot() as (snapshot, overlay):
             return find_next_op(
                 snapshot=snapshot,
@@ -3323,6 +3527,7 @@ class CsvEngine:
                 overlay=overlay,
                 temp_store=self._temp_store,
                 cancel=cancel,
+                selection_blocks=selection_blocks,
             )
 
     def replace_all(
@@ -3334,8 +3539,17 @@ class CsvEngine:
         case_sensitive: bool = False,
         cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress,
+        selection_blocks: list[tuple[slice, list[str]]] | None = None,
     ) -> tuple[TableSnapshot, int]:
-        """Replace all occurrences across target columns into new sidecar IPC files."""
+        """Replace all occurrences across target columns into new sidecar IPC files.
+
+        With `selection_blocks` only the selected cells are replaced (overlay edits,
+        auto-promoted to sidecar IPC files beyond `OVERLAY_PROMOTION_THRESHOLD`).
+        """
+        if selection_blocks is not None:
+            return self._replace_in_selection(
+                query, replacement, regex, case_sensitive, cancel, progress, selection_blocks
+            )
         with self._pin_snapshot() as (snapshot, overlay):
             new_cols, new_overlay, total_matches = replace_all_op(
                 snapshot=snapshot,
@@ -3373,12 +3587,14 @@ class CsvEngine:
                     "regex": regex,
                     "case_sensitive": case_sensitive,
                 },
-                label=f'Ersetzen: "{query}" → "{replacement}"',
+                label=t(
+                    "engine.csv_engine.replace_label", query=query, replacement=replacement
+                ),
             )
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description=f"Alle ersetzen ({total_matches} Treffer)",
+                description=t("engine.csv_engine.replace_all_desc", count=total_matches),
                 columns=new_cols,
                 overlay_version=new_ver,
             )
@@ -3390,6 +3606,70 @@ class CsvEngine:
                     recipe_steps=[step],
                 ),
                 total_matches,
+            )
+
+    def _replace_in_selection(
+        self,
+        query: str,
+        replacement: str,
+        regex: bool,
+        case_sensitive: bool,
+        cancel: CancelToken | None,
+        progress: ProgressCallback,
+        selection_blocks: list[tuple[slice, list[str]]],
+    ) -> tuple[TableSnapshot, int]:
+        with self._pin_snapshot() as (snapshot, overlay):
+            with self._lock:
+                cur_f0 = self._get_formulas_for(snapshot)
+                tracked_f_pids = {
+                    cid: set(fmap.keys()) for cid, fmap in cur_f0.items() if fmap
+                }
+            new_cols, new_overlay, total, cleared_formulas = replace_in_selection_op(
+                snapshot=snapshot,
+                query=query,
+                replacement=replacement,
+                selection_blocks=selection_blocks,
+                regex=regex,
+                case_sensitive=case_sensitive,
+                overlay=overlay,
+                temp_store=self._temp_store,
+                cancel=cancel,
+                progress=progress,
+                tracked_formula_pids=tracked_f_pids,
+                promotion_threshold=OVERLAY_PROMOTION_THRESHOLD,
+            )
+        if total == 0:
+            return snapshot, 0
+
+        with self._lock:
+            cur_formulas = self._get_formulas_for(snapshot)
+            new_formulas: dict[str, dict[int, str]] | None = None
+            for cid, pids in cleared_formulas.items():
+                col_f = cur_formulas.get(cid)
+                if not col_f:
+                    continue
+                hit = [pid for pid in pids if pid in col_f]
+                if hit:
+                    if new_formulas is None:
+                        new_formulas = {k: dict(v) for k, v in cur_formulas.items()}
+                    for pid in hit:
+                        new_formulas[cid].pop(pid, None)
+                    if not new_formulas[cid]:
+                        new_formulas.pop(cid, None)
+            new_ver = self._alloc_overlay_version()
+            new_snap = replace(
+                snapshot,
+                description=t("engine.csv_engine.replace_selection_desc", count=total),
+                columns=new_cols,
+                overlay_version=new_ver,
+            )
+            return (
+                self._push_snapshot(
+                    new_snap,
+                    overlay=new_overlay,
+                    formulas=new_formulas if new_formulas is not None else cur_formulas,
+                ),
+                total,
             )
 
     def compute_selection_stats(
@@ -3436,9 +3716,9 @@ class CsvEngine:
             kind="delete_filtered_rows",
             params={"keep_instead_of_delete": keep_instead_of_delete},
             label=(
-                "Nur gefilterte Zeilen behalten"
+                t("engine.csv_engine.keep_filtered_label")
                 if keep_instead_of_delete
-                else "Gefilterte Zeilen löschen"
+                else t("engine.csv_engine.delete_filtered_label")
             ),
         )
         return self._push_snapshot(new_snap, recipe_steps=[step])
@@ -3467,7 +3747,7 @@ class CsvEngine:
         step = RecipeStep(
             kind="delete_every_nth_row",
             params={"n": n, "offset": offset, "on_visible_only": on_visible_only},
-            label=f"Jede {n}. Zeile löschen (Offset {offset})",
+            label=t("engine.csv_engine.delete_nth_label", n=n, offset=offset),
         )
         return self._push_snapshot(new_snap, recipe_steps=[step])
 
@@ -3496,7 +3776,7 @@ class CsvEngine:
         step = RecipeStep(
             kind="deduplicate",
             params={"cols": col_names, "keep": keep},
-            label=f"Duplikate entfernen ({', '.join(col_names)}, {keep})",
+            label=t("engine.csv_engine.dedup_label", cols=", ".join(col_names), keep=keep),
         )
         return self._push_snapshot(new_snap, recipe_steps=[step]), removed_count
 
@@ -3526,10 +3806,10 @@ class CsvEngine:
             cur_formulas = self._get_formulas_for(snapshot)
             cleaned_formulas = self._drop_formulas_for_columns(cur_formulas, col_ids)
             mode_labels = {
-                "trim": "Trimmen",
-                "upper": "GROSSBUCHSTABEN",
-                "lower": "kleinbuchstaben",
-                "title": "Titel-Schreibweise",
+                "trim": t("engine.csv_engine.text_mode_trim"),
+                "upper": t("engine.csv_engine.text_mode_upper"),
+                "lower": t("engine.csv_engine.text_mode_lower"),
+                "title": t("engine.csv_engine.text_mode_title"),
             }
             step = RecipeStep(
                 kind="trim",
@@ -3539,7 +3819,7 @@ class CsvEngine:
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description=f"Text-Transformation ({mode})",
+                description=t("engine.csv_engine.text_transform_desc", mode=mode),
                 columns=new_cols,
                 overlay_version=new_ver,
             )
@@ -3557,6 +3837,7 @@ class CsvEngine:
         max_splits: int = 0,
         cancel: CancelToken | None = None,
         progress: ProgressCallback = noop_progress,
+        trim_whitespace: bool = False,
     ) -> TableSnapshot:
         """Split a column by `delimiter` into sidecar columns inserted right of `col_id`."""
         with self._pin_snapshot() as (snapshot, overlay):
@@ -3569,19 +3850,31 @@ class CsvEngine:
                 temp_store=self._temp_store,
                 cancel=cancel,
                 progress=progress,
+                trim_whitespace=trim_whitespace,
             )
         with self._lock:
             col_name_map = {c.col_id: c.name for c in snapshot.columns}
             src_name = col_name_map.get(col_id, col_id)
+            trim_suffix = t("engine.csv_engine.split_trim_suffix") if trim_whitespace else ""
             step = RecipeStep(
                 kind="split_text_to_columns",
-                params={"col": src_name, "delimiter": delimiter, "max_splits": max_splits},
-                label=f'Text in Spalten: "{src_name}" (Trenner {delimiter!r})',
+                params={
+                    "col": src_name,
+                    "delimiter": delimiter,
+                    "max_splits": max_splits,
+                    "trim_whitespace": bool(trim_whitespace),
+                },
+                label=t(
+                    "engine.csv_engine.split_label",
+                    col=src_name,
+                    delim=delimiter,
+                    trim=trim_suffix,
+                ),
             )
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description="Text in Spalten",
+                description=t("engine.csv_engine.split_desc"),
                 columns=new_cols,
                 overlay_version=new_ver,
             )
@@ -3645,9 +3938,14 @@ class CsvEngine:
             )
             step_kind = "formula_column" if mode == "calc" else "expression_column"
             step_label = (
-                f'Formel-Spalte "{target_col_name}": {expr_text}'
+                t("engine.csv_engine.formula_col_label", name=target_col_name, expr=expr_text)
                 if mode == "calc"
-                else f'Spalte "{target_col_name}" ({mode}): {expr_text}'
+                else t(
+                    "engine.csv_engine.calc_col_label",
+                    name=target_col_name,
+                    mode=mode,
+                    expr=expr_text,
+                )
             )
             step = RecipeStep(
                 kind=step_kind,
@@ -3664,7 +3962,7 @@ class CsvEngine:
             new_ver = self._alloc_overlay_version()
             new_snap = replace(
                 snapshot,
-                description=f"Spalte berechnen: {target_col_name}",
+                description=t("engine.csv_engine.calc_col_desc", name=target_col_name),
                 columns=new_cols,
                 overlay_version=new_ver,
             )
@@ -3803,15 +4101,19 @@ class CsvEngine:
                     "target_chars": config.target_chars,
                     "in_place": config.in_place,
                 },
-                label=(
-                    f"Mojibake reparieren ({config.encode_as} → {config.decode_as}, "
-                    f"{len(col_names)} Spalte(n))"
+                label=t(
+                    "engine.csv_engine.mojibake_label",
+                    enc=config.encode_as,
+                    dec=config.decode_as,
+                    count=len(col_names),
                 ),
             )
             new_ver = self._alloc_overlay_version()
-            desc = (
-                f"Encoding repariert ({config.encode_as} → {config.decode_as}, "
-                f"{changed:,} Zellen)"
+            desc = t(
+                "engine.csv_engine.mojibake_desc",
+                enc=config.encode_as,
+                dec=config.decode_as,
+                changed=changed,
             )
             new_snap = replace(
                 snapshot,
@@ -3886,8 +4188,10 @@ class CsvEngine:
                     "in_place": config.in_place,
                     "new_col_name": config.new_col_name,
                 },
-                label=(
-                    f"Datumsformat umstellen ({', '.join(col_names)} → {config.target_format})"
+                label=t(
+                    "engine.csv_engine.date_format_label",
+                    cols=", ".join(col_names),
+                    fmt=config.target_format,
                 ),
             )
             new_ver = self._alloc_overlay_version()
@@ -3948,10 +4252,10 @@ class CsvEngine:
                 else None
             )
             type_labels = {
-                "text": "Text",
-                "number": "Zahl",
-                "float": "Dezimalzahl",
-                "integer": "Ganzzahl",
+                "text": t("engine.numbers.short_types.text"),
+                "number": t("engine.numbers.short_types.number"),
+                "float": t("engine.numbers.short_types.float"),
+                "integer": t("engine.numbers.short_types.integer"),
             }
             t_lbl = type_labels.get(config.target_type, config.target_type)
             step = RecipeStep(
@@ -3964,7 +4268,11 @@ class CsvEngine:
                     "in_place": config.in_place,
                     "new_col_name": config.new_col_name,
                 },
-                label=f"Spaltentyp ändern ({', '.join(col_names)} → {t_lbl})",
+                label=t(
+                    "engine.csv_engine.column_type_label",
+                    cols=", ".join(col_names),
+                    type=t_lbl,
+                ),
             )
             new_ver = self._alloc_overlay_version()
             final_snap = replace(new_snap, overlay_version=new_ver)

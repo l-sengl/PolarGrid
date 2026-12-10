@@ -9,20 +9,34 @@ runs cleanly on headless Linux servers / AWS instances without a display.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
+
+from csv_editor.i18n import (
+    DEFAULT_LANGUAGE,
+    SETTINGS_APP,
+    SETTINGS_LANGUAGE_KEY,
+    SETTINGS_ORG,
+    set_language,
+    t,
+)
 
 
 def _run_headless_cli(cli_args: list[str]) -> int:
     """Execute a saved `.csvrecipe.json` template headless without importing Qt."""
+    env_lang = os.environ.get("POLARSGRID_LANG", "").strip()
+    if env_lang:
+        set_language(env_lang)
+
     parser = argparse.ArgumentParser(
         prog="csv-editor run",
-        description="Führt eine gespeicherte .csvrecipe.json-Vorlage headless auf einer CSV aus.",
+        description=t("cli.description"),
     )
     parser.add_argument(
         "recipe_path",
         type=Path,
-        help="Pfad zur Rezept-Vorlage (.csvrecipe.json)",
+        help=t("cli.help_recipe_path"),
     )
     parser.add_argument(
         "--input",
@@ -30,7 +44,7 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         dest="input_path",
         type=Path,
         required=True,
-        help="Pfad zur Eingabe-CSV",
+        help=t("cli.help_input_path"),
     )
     parser.add_argument(
         "--output",
@@ -38,7 +52,7 @@ def _run_headless_cli(cli_args: list[str]) -> int:
         dest="output_path",
         type=Path,
         default=None,
-        help="Pfad zur Ausgabe-CSV (Standard: <input_stem>_processed.csv)",
+        help=t("cli.help_output_path"),
     )
 
     try:
@@ -55,10 +69,10 @@ def _run_headless_cli(cli_args: list[str]) -> int:
     )
 
     if not recipe_path.is_file():
-        print(f"Fehler: Rezept-Datei nicht gefunden: {recipe_path}", file=sys.stderr)
+        print(t("cli.err_recipe_not_found", path=recipe_path), file=sys.stderr)
         return 1
     if not input_path.is_file():
-        print(f"Fehler: Eingabe-CSV nicht gefunden: {input_path}", file=sys.stderr)
+        print(t("cli.err_input_not_found", path=input_path), file=sys.stderr)
         return 1
 
     from csv_editor.engine.recipe import Recipe, RecipeRunner
@@ -78,10 +92,10 @@ def _run_headless_cli(cli_args: list[str]) -> int:
             output_path=output_path,
             progress_cb=_on_progress,
         )
-        print(f"Fertig: {result_path}")
+        print(t("cli.done", path=result_path))
         return 0
     except Exception as exc:  # noqa: BLE001
-        print(f"Fehler bei Ausführung der Vorlage: {exc}", file=sys.stderr)
+        print(t("cli.err_execution", error=exc), file=sys.stderr)
         return 1
 
 
@@ -92,7 +106,13 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "run":
         return _run_headless_cli(args[1:])
 
-    # Lazy-import Qt UI only in GUI mode
+    # Lazy-import Qt UI only in GUI mode, initializing saved UI language before widgets exist
+    from PySide6.QtCore import QSettings
+
+    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+    saved_lang = str(settings.value(SETTINGS_LANGUAGE_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE)
+    set_language(saved_lang)
+
     from csv_editor.ui.main_window import run_app
 
     initial_file = Path(args[0]) if args else None

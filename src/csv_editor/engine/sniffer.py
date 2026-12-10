@@ -23,6 +23,7 @@ from csv_editor.engine.types import (
     LineTerminatorOption,
     SniffResult,
 )
+from csv_editor.i18n import t
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
 csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
@@ -191,7 +192,7 @@ def _detect_eol(text: str, quote_char: str | None = '"') -> tuple[LineTerminator
 
     nonzero = (crlf > 0) + (lf > 0) + (cr > 0)
     if nonzero > 1:
-        return "auto", "Gemischt"
+        return "auto", t("engine.sniffer.eol_mixed")
     if crlf > 0:
         return "\r\n", r"CRLF (\r\n)"
     if lf > 0:
@@ -539,22 +540,26 @@ def _build_preview(
     if max_cols == 0:
         return [], []
 
+    col_prefix = t("common.column_prefix")
     if cfg.has_header:
         headers: list[str] = []
         for idx in range(max_cols):
             val = header_row[idx].strip() if idx < len(header_row) else ""
-            headers.append(val if val else f"Spalte_{idx + 1}")
+            headers.append(val if val else f"{col_prefix}_{idx + 1}")
     else:
-        headers = [f"Spalte_{idx + 1}" for idx in range(max_cols)]
+        headers = [f"{col_prefix}_{idx + 1}" for idx in range(max_cols)]
 
     preview_rows: list[list[str]] = []
     for row in data_rows:
         if len(row) < max_cols:
-            preview_rows.append(row + [""] * (max_cols - len(row)))
+            padded = row + [""] * (max_cols - len(row))
         elif len(row) > max_cols:
-            preview_rows.append(row[:max_cols])
+            padded = row[:max_cols]
         else:
-            preview_rows.append(row)
+            padded = list(row)
+        if cfg.trim_whitespace:
+            padded = [cell.strip() for cell in padded]
+        preview_rows.append(padded)
 
     # Apply optional per-column date / numeric normalization to the preview rows
     if preview_rows and cfg.column_types:
@@ -691,6 +696,7 @@ def sniff_csv(
         import_date_target_format=(
             override.import_date_target_format if override is not None else "YYYY-MM-DD"
         ),
+        trim_whitespace=override.trim_whitespace if override is not None else False,
     )
 
     preview_headers, preview_rows = _build_preview(

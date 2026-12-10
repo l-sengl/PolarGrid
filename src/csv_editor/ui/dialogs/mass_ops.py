@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.types import ColumnRef, TextTransformMode, excel_col_name
+from csv_editor.i18n import t
 
 
 class DeleteEveryNthDialog(QDialog):
@@ -38,7 +39,7 @@ class DeleteEveryNthDialog(QDialog):
         self._total_rows = total_rows
         self._visible_rows = visible_rows
 
-        self.setWindowTitle("Jede n-te Zeile löschen")
+        self.setWindowTitle(t("dialogs.mass_ops.delete_nth_title"))
         self.setMinimumWidth(400)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
 
@@ -56,12 +57,12 @@ class DeleteEveryNthDialog(QDialog):
         self.start_row_spin.setValue(1)
         self.start_row_spin.valueChanged.connect(self._update_preview)
 
-        form.addRow("Jede n-te Zeile löschen (n ≥ 2):", self.n_spin)
-        form.addRow("Beginnend ab Zeile (1-basiert):", self.start_row_spin)
+        form.addRow(t("dialogs.mass_ops.delete_nth_n"), self.n_spin)
+        form.addRow(t("dialogs.mass_ops.delete_nth_start"), self.start_row_spin)
         root.addLayout(form)
 
         self.visible_only_check = QCheckBox(
-            "Nur auf aktuell sichtbare (gefilterte) Zeilen anwenden", self
+            t("dialogs.mass_ops.delete_nth_visible_only"), self
         )
         self.visible_only_check.setChecked(has_active_filters)
         self.visible_only_check.setEnabled(has_active_filters)
@@ -75,9 +76,9 @@ class DeleteEveryNthDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel_btn = QPushButton("Abbrechen", self)
+        cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton("Löschen", self)
+        ok_btn = QPushButton(t("common.delete"), self)
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
@@ -93,14 +94,19 @@ class DeleteEveryNthDialog(QDialog):
             self._visible_rows if self.visible_only_check.isChecked() else self._total_rows
         )
         if target_total < start_1:
-            self.preview_label.setText("Betroffene Zeilen: keine")
+            self.preview_label.setText(t("dialogs.mass_ops.delete_nth_none"))
             return
         total_affected = ((target_total - start_1) // n) + 1
         samples = [str(start_1 + i * n) for i in range(min(8, total_affected))]
         suffix = ", ..." if total_affected > 8 else ""
         self.preview_label.setText(
-            f"Betroffene Zeilen ({total_affected:,} von {target_total:,}): "
-            f"{', '.join(samples)}{suffix}"
+            t(
+                "dialogs.mass_ops.delete_nth_preview",
+                affected=total_affected,
+                total=target_total,
+                samples=", ".join(samples),
+                suffix=suffix,
+            )
         )
 
     def get_params(self) -> tuple[int, int, bool]:
@@ -150,7 +156,7 @@ class DeduplicateDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Duplikate entfernen")
+        self.setWindowTitle(t("dialogs.mass_ops.dedup_title"))
         self.setMinimumWidth(400)
         self.setMinimumHeight(380)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -158,12 +164,12 @@ class DeduplicateDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        root.addWidget(QLabel("Schlüsselspalten für Duplikat-Prüfung:", self))
+        root.addWidget(QLabel(t("dialogs.mass_ops.dedup_key_cols"), self))
 
         quick_row = QHBoxLayout()
-        sel_all_btn = QPushButton("Alle auswählen", self)
+        sel_all_btn = QPushButton(t("common.select_all"), self)
         sel_all_btn.clicked.connect(lambda: _set_all_checked(self.col_list, True))
-        sel_none_btn = QPushButton("Alle abwählen", self)
+        sel_none_btn = QPushButton(t("common.deselect_all"), self)
         sel_none_btn.clicked.connect(lambda: _set_all_checked(self.col_list, False))
         quick_row.addWidget(sel_all_btn)
         quick_row.addWidget(sel_none_btn)
@@ -176,16 +182,16 @@ class DeduplicateDialog(QDialog):
 
         form = QFormLayout()
         self.keep_combo = QComboBox(self)
-        self.keep_combo.addItem("Erste Zeile behalten", "first")
-        self.keep_combo.addItem("Letzte Zeile behalten", "last")
-        form.addRow("Bei Duplikaten:", self.keep_combo)
+        self.keep_combo.addItem(t("dialogs.mass_ops.dedup_keep_first"), "first")
+        self.keep_combo.addItem(t("dialogs.mass_ops.dedup_keep_last"), "last")
+        form.addRow(t("dialogs.mass_ops.dedup_on_dup"), self.keep_combo)
         root.addLayout(form)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel_btn = QPushButton("Abbrechen", self)
+        cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton("Duplikate entfernen", self)
+        ok_btn = QPushButton(t("dialogs.mass_ops.dedup_ok"), self)
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
@@ -207,7 +213,7 @@ class TextTransformDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Text bereinigen / umwandeln")
+        self.setWindowTitle(t("dialogs.mass_ops.text_transform_title"))
         self.setMinimumWidth(400)
         self.setMinimumHeight(380)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -217,19 +223,19 @@ class TextTransformDialog(QDialog):
 
         form = QFormLayout()
         self.mode_combo = QComboBox(self)
-        self.mode_combo.addItem("Leerzeichen entfernen (Trim)", "trim")
-        self.mode_combo.addItem("GROSSBUCHSTABEN", "upper")
-        self.mode_combo.addItem("kleinbuchstaben", "lower")
-        self.mode_combo.addItem("Titel-Schreibweise (Title Case)", "title")
-        form.addRow("Aktion:", self.mode_combo)
+        self.mode_combo.addItem(t("dialogs.mass_ops.text_transform_trim"), "trim")
+        self.mode_combo.addItem(t("dialogs.mass_ops.text_transform_upper"), "upper")
+        self.mode_combo.addItem(t("dialogs.mass_ops.text_transform_lower"), "lower")
+        self.mode_combo.addItem(t("dialogs.mass_ops.text_transform_title_case"), "title")
+        form.addRow(t("dialogs.mass_ops.text_transform_action"), self.mode_combo)
         root.addLayout(form)
 
-        root.addWidget(QLabel("Zielspalten:", self))
+        root.addWidget(QLabel(t("dialogs.mass_ops.text_transform_target_cols"), self))
 
         quick_row = QHBoxLayout()
-        sel_all_btn = QPushButton("Alle auswählen", self)
+        sel_all_btn = QPushButton(t("common.select_all"), self)
         sel_all_btn.clicked.connect(lambda: _set_all_checked(self.col_list, True))
-        sel_none_btn = QPushButton("Alle abwählen", self)
+        sel_none_btn = QPushButton(t("common.deselect_all"), self)
         sel_none_btn.clicked.connect(lambda: _set_all_checked(self.col_list, False))
         quick_row.addWidget(sel_all_btn)
         quick_row.addWidget(sel_none_btn)
@@ -242,9 +248,9 @@ class TextTransformDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel_btn = QPushButton("Abbrechen", self)
+        cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton("Anwenden", self)
+        ok_btn = QPushButton(t("common.apply"), self)
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)

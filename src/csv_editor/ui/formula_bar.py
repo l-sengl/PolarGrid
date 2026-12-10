@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.types import excel_col_name
+from csv_editor.i18n import t
 
 
 class FormulaBar(QWidget):
@@ -37,8 +38,8 @@ class FormulaBar(QWidget):
         )
 
         self.mode_combo = QComboBox(self)
-        self.mode_combo.addItem("fx Formel", "fx")
-        self.mode_combo.addItem("py Python", "py")
+        self.mode_combo.addItem(t("formula_bar.mode_fx"), "fx")
+        self.mode_combo.addItem(t("formula_bar.mode_py"), "py")
         self.mode_combo.setFixedWidth(96)
         self.mode_combo.currentIndexChanged.connect(self._update_placeholder)
 
@@ -47,11 +48,11 @@ class FormulaBar(QWidget):
 
         self.apply_btn = QPushButton("✓", self)
         self.apply_btn.setFixedWidth(28)
-        self.apply_btn.setToolTip("Übernehmen (Enter)")
+        self.apply_btn.setToolTip(t("formula_bar.apply_tooltip"))
         self.apply_btn.clicked.connect(self._on_commit)
 
-        self.calc_dialog_btn = QPushButton("Spalte berechnen...", self)
-        self.calc_dialog_btn.setToolTip("Berechnete Spalte / Python-Transformation (Ctrl+E)")
+        self.calc_dialog_btn = QPushButton(t("formula_bar.calc_column_btn"), self)
+        self.calc_dialog_btn.setToolTip(t("formula_bar.calc_column_tooltip"))
         self.calc_dialog_btn.clicked.connect(self.open_python_dialog_requested)
 
         layout.addWidget(self.address_label)
@@ -77,13 +78,9 @@ class FormulaBar(QWidget):
 
     def _update_placeholder(self) -> None:
         if self.current_mode == "py":
-            self.input_edit.setPlaceholderText(
-                'Python-Spaltenausdruck (z.B. f"{row[\'A\']}_{row[\'B\']}" oder Ctrl+E)...'
-            )
+            self.input_edit.setPlaceholderText(t("formula_bar.placeholder_py"))
         else:
-            self.input_edit.setPlaceholderText(
-                "Wert oder Calc-Formel eingeben (z.B. =WENN(B1>100; RUNDEN(B1*1.19; 2); 0))..."
-            )
+            self.input_edit.setPlaceholderText(t("formula_bar.placeholder_fx"))
 
     def _on_commit(self) -> None:
         self.commit_requested.emit(self.current_mode, self.input_edit.text())

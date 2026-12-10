@@ -29,6 +29,7 @@ from csv_editor.engine.types import (
     ProgressCallback,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 
 class EditOverlay(Mapping[str, Mapping[int, Any]]):
@@ -346,7 +347,7 @@ def promote_overlay_column(
 
             writer.write_batch(pa.RecordBatch.from_arrays([arr], schema=schema))
             pct = min(99, int(((b_idx + 1) * 100) // max(num_batches, 1)))
-            progress(pct, f"Materialisiere Spalte '{col_ref.name}' ({pct} %)...")
+            progress(pct, t("engine.overlay.materializing", name=col_ref.name, pct=pct))
 
     new_col_ref = replace(
         col_ref,

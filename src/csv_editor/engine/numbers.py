@@ -34,6 +34,7 @@ from csv_editor.engine.types import (
     UnparsableNumberPolicy,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
@@ -48,11 +49,31 @@ COLUMN_TARGET_TYPE_OPTIONS: tuple[tuple[str, ColumnTargetType], ...] = (
     ("Text (String — alphabetische Sortierung)", "text"),
 )
 
+
+def get_column_target_type_options() -> tuple[tuple[str, ColumnTargetType], ...]:
+    """Return localized `(label, ColumnTargetType)` choices for column type conversion."""
+    return (
+        (t("engine.numbers.target_types.number"), "number"),
+        (t("engine.numbers.target_types.float"), "float"),
+        (t("engine.numbers.target_types.integer"), "integer"),
+        (t("engine.numbers.target_types.text"), "text"),
+    )
+
+
 DECIMAL_SEPARATOR_OPTIONS: tuple[tuple[str, DecimalSeparatorMode], ...] = (
     ("Automatisch (12.50 & 12,50 / 1.234,56)", "auto"),
     ("Komma — Deutsch (1.234,56)", "comma"),
     ("Punkt — International (1,234.56)", "dot"),
 )
+
+
+def get_decimal_separator_options() -> tuple[tuple[str, DecimalSeparatorMode], ...]:
+    """Return localized `(label, DecimalSeparatorMode)` choices for numeric parsing."""
+    return (
+        (t("engine.numbers.decimal_separators.auto"), "auto"),
+        (t("engine.numbers.decimal_separators.comma"), "comma"),
+        (t("engine.numbers.decimal_separators.dot"), "dot"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +586,7 @@ def apply_column_type_conversion_op(
     processed_cols = 0
     total_unparsable = 0
 
-    progress(0, "Konvertiere Spaltentyp...")
+    progress(0, t("engine.numbers.converting"))
 
     for col in snapshot.columns:
         if col.col_id not in target_set_ids:
@@ -835,7 +856,12 @@ def apply_column_type_conversion_op(
                     pct = min(99, int((done_units * 100) // total_units))
                     progress(
                         pct,
-                        f"Spaltentyp ändern ({col.name}: Batch {b_idx + 1}/{num_batches})...",
+                        t(
+                            "engine.numbers.batch_progress",
+                            col=col.name,
+                            batch=b_idx + 1,
+                            total=num_batches,
+                        ),
                     )
             except BaseException:
                 writer.abort()
@@ -883,13 +909,13 @@ def apply_column_type_conversion_op(
         processed_cols += 1
 
     type_labels = {
-        "text": "Text",
-        "number": "Zahl",
-        "float": "Dezimalzahl",
-        "integer": "Ganzzahl",
+        "text": t("engine.numbers.short_types.text"),
+        "number": t("engine.numbers.short_types.number"),
+        "float": t("engine.numbers.short_types.float"),
+        "integer": t("engine.numbers.short_types.integer"),
     }
     t_lbl = type_labels.get(config.target_type, config.target_type)
-    desc = f"Spaltentyp geändert → {t_lbl}"
+    desc = t("engine.numbers.desc", type=t_lbl)
     new_snap = TableSnapshot(
         description=desc,
         physical_row_count=snapshot.physical_row_count,

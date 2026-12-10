@@ -33,6 +33,7 @@ from csv_editor.engine.types import (
     TableSnapshot,
     excel_col_name,
 )
+from csv_editor.i18n import t
 from csv_editor.ui.workers import DebouncedPageFetcher
 
 MAX_CACHED_PAGES: int = 8
@@ -152,7 +153,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
         self._col_is_numeric: tuple[bool, ...] = ()
         self._col_is_date: tuple[bool, ...] = ()
         self._header_labels: tuple[str, ...] = ()
+        self._header_tooltips: tuple[str, ...] = ()
         self._filtered_col_ids: frozenset[str] = frozenset()
+        self._regex_filtered_col_ids: frozenset[str] = frozenset()
         self._sort_directions: dict[str, bool] = {}
 
         self._generation: int = 0
@@ -278,6 +281,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
     @staticmethod
     def _build_header_labels(snapshot: TableSnapshot) -> tuple[str, ...]:
         filtered_ids = {f.col_id for f in snapshot.active_filters}
+        regex_filtered_ids = {
+            f.col_id for f in snapshot.active_filters if f.op in ("regex", "not_regex")
+        }
         sort_dirs = {s.col_id: s.descending for s in snapshot.active_sorts}
         labels: list[str] = []
         for idx, col in enumerate(snapshot.columns):
@@ -285,16 +291,54 @@ class VirtualCsvTableModel(QAbstractTableModel):
             suffix_parts: list[str] = []
             if col.col_id in sort_dirs:
                 suffix_parts.append("▼" if sort_dirs[col.col_id] else "▲")
-            if col.col_id in filtered_ids:
+            if col.col_id in regex_filtered_ids:
+                suffix_parts.append("⏷ [.*]")
+            elif col.col_id in filtered_ids:
                 suffix_parts.append("⏷")
             if suffix_parts:
                 base = f"{base} {' '.join(suffix_parts)}"
             labels.append(base)
         return tuple(labels)
 
+    @staticmethod
+    def _build_header_tooltips(snapshot: TableSnapshot) -> tuple[str, ...]:
+        filters_by_col: dict[str, list[str]] = {}
+        for f in snapshot.active_filters:
+            if f.op == "regex":
+                cs = t("table.header_filter_case") if f.case_sensitive else ""
+                desc = t("table.header_filter_regex", pattern=f.value, cs=cs)
+            elif f.op == "not_regex":
+                cs = t("table.header_filter_case") if f.case_sensitive else ""
+                desc = t("table.header_filter_not_regex", pattern=f.value, cs=cs)
+            elif f.op == "is_empty":
+                desc = t("table.header_filter_empty")
+            elif f.op == "not_empty":
+                desc = t("table.header_filter_not_empty")
+            elif f.op == "between":
+                desc = t("table.header_filter_between", v1=f.value, v2=f.value2)
+            else:
+                desc = f"{f.op}: {f.value}"
+            filters_by_col.setdefault(f.col_id, []).append(desc)
+
+        tooltips: list[str] = []
+        for col in snapshot.columns:
+            parts = filters_by_col.get(col.col_id)
+            if parts:
+                tooltips.append(
+                    t("table.header_filter_active", items="\n".join(f"• {p}" for p in parts))
+                )
+            else:
+                tooltips.append("")
+        return tuple(tooltips)
+
     def is_column_filtered(self, col_idx: int) -> bool:
         if 0 <= col_idx < self._col_count:
             return self._col_ids[col_idx] in self._filtered_col_ids
+        return False
+
+    def is_column_regex_filtered(self, col_idx: int) -> bool:
+        if 0 <= col_idx < self._col_count:
+            return self._col_ids[col_idx] in self._regex_filtered_col_ids
         return False
 
     def set_snapshot(self, snapshot: TableSnapshot | None) -> None:
@@ -313,7 +357,9 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._col_is_numeric = ()
             self._col_is_date = ()
             self._header_labels = ()
+            self._header_tooltips = ()
             self._filtered_col_ids = frozenset()
+            self._regex_filtered_col_ids = frozenset()
             self._sort_directions = {}
         else:
             self._row_count = snapshot.visible_rows
@@ -325,8 +371,12 @@ class VirtualCsvTableModel(QAbstractTableModel):
             self._col_is_numeric = tuple(bool(col.dtype.is_numeric()) for col in snapshot.columns)
             self._col_is_date = tuple(bool(col.is_date) for col in snapshot.columns)
             self._filtered_col_ids = frozenset(f.col_id for f in snapshot.active_filters)
+            self._regex_filtered_col_ids = frozenset(
+                f.col_id for f in snapshot.active_filters if f.op in ("regex", "not_regex")
+            )
             self._sort_directions = {s.col_id: s.descending for s in snapshot.active_sorts}
             self._header_labels = self._build_header_labels(snapshot)
+            self._header_tooltips = self._build_header_tooltips(snapshot)
 
         self.endResetModel()
         self.snapshot_changed.emit(snapshot)
@@ -351,19 +401,27 @@ class VirtualCsvTableModel(QAbstractTableModel):
             return
 
         new_filtered = frozenset(f.col_id for f in snapshot.active_filters)
+        new_regex_filtered = frozenset(
+            f.col_id for f in snapshot.active_filters if f.op in ("regex", "not_regex")
+        )
         new_sorts = {s.col_id: s.descending for s in snapshot.active_sorts}
         new_headers = self._build_header_labels(snapshot)
+        new_tooltips = self._build_header_tooltips(snapshot)
         headers_changed = (
             new_headers != self._header_labels
+            or new_tooltips != self._header_tooltips
             or new_filtered != self._filtered_col_ids
+            or new_regex_filtered != self._regex_filtered_col_ids
             or new_sorts != self._sort_directions
         )
         self._snapshot = snapshot
         self._col_is_numeric = tuple(bool(col.dtype.is_numeric()) for col in snapshot.columns)
         self._col_is_date = tuple(bool(col.is_date) for col in snapshot.columns)
         self._filtered_col_ids = new_filtered
+        self._regex_filtered_col_ids = new_regex_filtered
         self._sort_directions = new_sorts
         self._header_labels = new_headers
+        self._header_tooltips = new_tooltips
 
         if headers_changed and self._col_count > 0:
             self.headerDataChanged.emit(
@@ -425,6 +483,11 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 return self._phantom_header_brush
             if orientation == Qt.Orientation.Vertical and self.is_phantom_row(section):
                 return self._phantom_header_brush
+            return None
+        if role == Qt.ItemDataRole.ToolTipRole and orientation == Qt.Orientation.Horizontal:
+            if 0 <= section < self._col_count:
+                tip = self._header_tooltips[section]
+                return tip or None
             return None
         if role != Qt.ItemDataRole.DisplayRole:
             return None
@@ -652,16 +715,25 @@ class VirtualCsvTableModel(QAbstractTableModel):
                     page[new_cid] = [None] * p_len
 
         if new_data_rows > old_data_rows:
-            last_old_page = (old_data_rows - 1) // self._page_size if old_data_rows > 0 else 0
-            if last_old_page in self._page_cache:
-                tail_page = self._page_cache[last_old_page]
-                target_len = min(self._page_size, new_data_rows - last_old_page * self._page_size)
-                for cid in new_col_ids:
-                    col_list = tail_page.get(cid)
-                    if col_list is None:
-                        tail_page[cid] = [None] * target_len
-                    elif len(col_list) < target_len:
-                        col_list.extend([None] * (target_len - len(col_list)))
+            if (
+                old_data_rows == 0
+                and new_data_rows <= self._page_size
+                and 0 not in self._page_cache
+            ):
+                self._store_page(0, {cid: [None] * new_data_rows for cid in new_col_ids})
+            else:
+                last_old_page = (old_data_rows - 1) // self._page_size if old_data_rows > 0 else 0
+                if last_old_page in self._page_cache:
+                    tail_page = self._page_cache[last_old_page]
+                    target_len = min(
+                        self._page_size, new_data_rows - last_old_page * self._page_size
+                    )
+                    for cid in new_col_ids:
+                        col_list = tail_page.get(cid)
+                        if col_list is None:
+                            tail_page[cid] = [None] * target_len
+                        elif len(col_list) < target_len:
+                            col_list.extend([None] * (target_len - len(col_list)))
 
         edit_page_idx = edit_row // self._page_size
         edit_page = self._page_cache.get(edit_page_idx)
@@ -724,8 +796,8 @@ class VirtualCsvTableModel(QAbstractTableModel):
                 and self._task_runner is not None
             ):
                 self._task_runner(
-                    "Zeilen anfügen",
-                    "Erweitere Tabelle...",
+                    t("tasks.append_rows_title"),
+                    t("tasks.append_rows_init"),
                     lambda cancel, progress: self._engine.materialize_and_set_cells(
                         [(row, col, value)],
                         cancel=cancel,

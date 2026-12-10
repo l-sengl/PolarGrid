@@ -31,6 +31,7 @@ from csv_editor.engine.types import (
     TableSnapshot,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
 csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
@@ -315,9 +316,7 @@ def _atomic_replace_with_retry(
                 time.sleep(base_delay_s * (attempt + 1))
 
     raise PermissionError(
-        f"Zieldatei '{dst.name}' konnte nicht überschrieben werden "
-        "(möglicherweise in einem anderen Programm wie Excel geöffnet oder schreibgeschützt): "
-        f"{last_exc}"
+        t("engine.exporter.overwrite_locked", name=dst.name, error=last_exc)
     ) from last_exc
 
 
@@ -359,7 +358,7 @@ def export_snapshot_to_csv(
     columns = snapshot.columns
     col_ids = [c.col_id for c in columns]
 
-    progress(0, f"Exportiere nach {out_path.name}...")
+    progress(0, t("engine.exporter.start", name=out_path.name))
 
     try:
         with open(
@@ -430,7 +429,10 @@ def export_snapshot_to_csv(
                     if total_rows > 0
                     else 99
                 )
-                progress(pct, f"Exportiere ({written_rows:,} / {total_rows:,} Zeilen)...")
+                progress(
+                    pct,
+                    t("engine.exporter.progress", written=written_rows, total=total_rows),
+                )
 
                 if actual_chunk == 0:
                     break
@@ -444,7 +446,7 @@ def export_snapshot_to_csv(
         if cancel is not None:
             cancel.raise_if_cancelled()
         _atomic_replace_with_retry(tmp_path, out_path)
-        progress(100, f"Export abgeschlossen ({total_rows:,} Zeilen).")
+        progress(100, t("engine.exporter.done", rows=total_rows))
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

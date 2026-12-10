@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import ColumnRef, ExpressionMode, excel_col_name
+from csv_editor.i18n import t
 
 PREVIEW_ROWS: int = 20
 
@@ -45,7 +46,7 @@ class PythonCalcDialog(QDialog):
         self._columns = list(columns)
         self._preview_valid = False
 
-        self.setWindowTitle("Berechnete Spalte & Python-Transformation")
+        self.setWindowTitle(t("dialogs.python_calc.title"))
         self.setMinimumWidth(680)
         self.setMinimumHeight(520)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -56,9 +57,9 @@ class PythonCalcDialog(QDialog):
         # --- Mode & Expression ---
         form = QFormLayout()
         self.mode_combo = QComboBox(self)
-        self.mode_combo.addItem("Polars-Ausdruck (schnell, z.B. c(\"Preis\") * 1.19)", "polars")
-        self.mode_combo.addItem("Calc-Formel (z.B. =WENN(B1>100; RUNDEN(B1*1.19; 2); 0))", "calc")
-        self.mode_combo.addItem("Python-Ausdruck (z.B. val.strip()[:5] oder row['Name'])", "python")
+        self.mode_combo.addItem(t("dialogs.python_calc.mode_polars"), "polars")
+        self.mode_combo.addItem(t("dialogs.python_calc.mode_calc"), "calc")
+        self.mode_combo.addItem(t("dialogs.python_calc.mode_python"), "python")
         for idx in range(self.mode_combo.count()):
             if self.mode_combo.itemData(idx) == initial_mode:
                 self.mode_combo.setCurrentIndex(idx)
@@ -67,21 +68,23 @@ class PythonCalcDialog(QDialog):
 
         self.expr_edit = QLineEdit(self)
         self.expr_edit.setText(initial_expr)
-        self.expr_edit.setPlaceholderText('z.B. c("Preis") * 1.19  oder  =A1 & "-" & B1')
+        self.expr_edit.setPlaceholderText(t("dialogs.python_calc.expr_placeholder"))
         self.expr_edit.textChanged.connect(self._schedule_preview)
 
-        form.addRow("Modus:", self.mode_combo)
-        form.addRow("Ausdruck:", self.expr_edit)
+        form.addRow(t("dialogs.python_calc.mode_label"), self.mode_combo)
+        form.addRow(t("dialogs.python_calc.expr_label"), self.expr_edit)
         root.addLayout(form)
 
         # --- Target column choice ---
         target_row = QHBoxLayout()
-        self.new_col_radio = QRadioButton("Neue Spalte:", self)
+        self.new_col_radio = QRadioButton(t("dialogs.python_calc.new_col"), self)
         self.new_col_radio.setChecked(True)
         self.new_col_name_edit = QLineEdit(self)
-        self.new_col_name_edit.setText(f"Berechnet_{len(self._columns) + 1}")
+        self.new_col_name_edit.setText(
+            f"{t('common.calculated_prefix')}_{len(self._columns) + 1}"
+        )
 
-        self.overwrite_radio = QRadioButton("Spalte überschreiben:", self)
+        self.overwrite_radio = QRadioButton(t("dialogs.python_calc.overwrite_col"), self)
         self.overwrite_combo = QComboBox(self)
         for idx, col in enumerate(self._columns):
             self.overwrite_combo.addItem(f"{excel_col_name(idx)}: {col.name}", col.col_id)
@@ -96,7 +99,7 @@ class PythonCalcDialog(QDialog):
         root.addLayout(target_row)
 
         self.only_visible_check = QCheckBox(
-            "Nur auf aktuell sichtbare (gefilterte) Zeilen anwenden", self
+            t("dialogs.python_calc.only_visible"), self
         )
         self.only_visible_check.setEnabled(has_active_filters)
         self.only_visible_check.setChecked(False)
@@ -113,11 +116,13 @@ class PythonCalcDialog(QDialog):
 
         # --- 20-row live preview table ---
         root.addWidget(
-            QLabel(f"Live-Vorschau (erste {PREVIEW_ROWS} Zeilen: Vorher → Nachher):", self)
+            QLabel(t("dialogs.python_calc.preview_label", rows=PREVIEW_ROWS), self)
         )
         self.preview_table = QTableWidget(self)
         self.preview_table.setColumnCount(2)
-        self.preview_table.setHorizontalHeaderLabels(["Vorher", "Nachher"])
+        self.preview_table.setHorizontalHeaderLabels(
+            [t("dialogs.python_calc.col_before"), t("dialogs.python_calc.col_after")]
+        )
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview_table.verticalHeader().setDefaultSectionSize(22)
         self.preview_table.horizontalHeader().setSectionResizeMode(
@@ -128,9 +133,9 @@ class PythonCalcDialog(QDialog):
         # --- Buttons ---
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel_btn = QPushButton("Abbrechen", self)
+        cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        self.apply_btn = QPushButton("Auf Tabelle anwenden", self)
+        self.apply_btn = QPushButton(t("dialogs.python_calc.apply_btn"), self)
         self.apply_btn.setDefault(True)
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self.accept)
@@ -179,7 +184,7 @@ class PythonCalcDialog(QDialog):
                 sample_rows=PREVIEW_ROWS,
             )
         except Exception as exc:  # noqa: BLE001
-            self.error_label.setText(f"Fehler im Ausdruck: {exc}")
+            self.error_label.setText(t("dialogs.python_calc.expr_error", error=exc))
             self.preview_table.setRowCount(0)
             self._preview_valid = False
             self.apply_btn.setEnabled(False)
@@ -205,5 +210,8 @@ class PythonCalcDialog(QDialog):
             ov_id = str(self.overwrite_combo.currentData())
             ov_name = next((c.name for c in self._columns if c.col_id == ov_id), "")
             return ov_name, ov_id, expr, mode, only_vis
-        name = self.new_col_name_edit.text().strip() or f"Berechnet_{len(self._columns) + 1}"
+        name = (
+            self.new_col_name_edit.text().strip()
+            or f"{t('common.calculated_prefix')}_{len(self._columns) + 1}"
+        )
         return name, None, expr, mode, only_vis

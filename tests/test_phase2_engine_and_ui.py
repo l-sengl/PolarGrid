@@ -106,6 +106,7 @@ def test_export_csv_dialects_encodings_and_eol(tmp_csv_dir: Path, tmp_path: Path
     csv_path.write_text(
         'code;text;note\n001;"Hallo, Welt";Ümlaut € 😀\n002;"Zeile1\nZeile2";OK\n',
         encoding="utf-8",
+        newline="\n",
     )
 
     with CsvEngine(temp_root=tmp_path / "temp") as engine:

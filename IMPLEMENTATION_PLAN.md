@@ -1651,6 +1651,16 @@ Aufgabe – Implementiere Phase 24 (Suchen & Ersetzen – Option „Nur Auswahl�
 
 ---
 
+### Phase 24b (Qualitätssicherung, manuell): Test-Review durch den Nutzer
+
+* **Ziel:** Vor Beginn von Phase 25 geht der Nutzer die Test-Suite (`tests/`) selbst noch einmal durch und bewertet Abdeckung, Lesbarkeit und Aussagekraft der Tests (insbesondere Phasen 19–24).
+* **Umfang:**
+  * Manuelles Review der neuen Tests (`test_phase22_new_csv.py`, `test_phase23_autofill_series.py`, `test_phase24_find_replace_selection.py`) und Ergänzung fehlender Randfälle.
+  * Klärung der bekannten, nicht Phase-24-bezogenen Fehlschläge: `test_phase21_toolbar_and_filter_delete` (Toolbar-Überlauf `>>` im Offscreen-Modus), `test_visual_and_e2e` (Import-Dialog-Breite 1562 px), `test_phase2_engine_and_ui` (Export-Zeilenenden) sowie `test_sniffer_and_importer` (EOL-/Quote-Erkennung).
+* **Abnahme:** Der Nutzer gibt die Test-Suite frei; `pytest` und `ruff check` laufen grün. Kein Code-Auftrag für den Agenten, solange keine konkreten Änderungswünsche vorliegen.
+
+---
+
 ### Phase 25 (UX-Upgrade, ~2 h): Option „Leerzeichen trimmen“ (Trim Whitespaces) beim CSV-Import & bei „Text in Spalten“
 
 * **Motivation & Ausgangslage:**
@@ -1705,27 +1715,125 @@ Aufgabe – Implementiere Phase 25 (Option „Leerzeichen trimmen“ beim CSV-Im
 
 ---
 
-### Phase TBD (Internationalisierung / i18n, ~1–2 Tage): Mehrsprachigkeit (DE / EN & erweiterbare JSON-Sprachdateien, Sprachwechsel mit Neustart)
+### Phase 26 (UX-Upgrade, ~2–2,5 h): Persistente Nutzer-Standardkonfiguration (`UserConfig`, „Als Standard speichern“ & Einstellungsdialog)
 
 * **Motivation & Ausgangslage:**
-  * Aktuell sind sämtliche UI-Texte (Menüs, Werkzeugleiste, Kontextmenüs, 11 Dialoge, Statusleiste) sowie Engine-Meldungen (Fortschrittstexte, Fehlermeldungen, Undo-Beschreibungen, Rezept-Labels, Dropdown-Optionen) direkt als deutsche Strings im Code hinterlegt.
+  * Bisher werden nur einzelne Ansichtsoptionen (`memory_mode`, `number_display_format`) über `QSettings` gemerkt, während wiederkehrende persönliche Voreinstellungen für Import-Optionen (z. B. *„Alles als Text laden“*, *„Leerzeichen trimmen“*, Ziel-Datumsformat), Export-Format (Delimiter, Encoding, Zeilenende) und Werkzeuge (*Text in Spalten*, *Datumsformat*, *Suchen & Ersetzen*) bei jedem Öffnen erneut gewählt werden müssen.
+  * **Bewusste Abgrenzung beim CSV-Import (Sniffer-Schutz):** Dateispezifische Dialekt-Eigenschaften, die sich von Datei zu Datei realistisch ändern können — insbesondere **Trennzeichen (`delimiter`)**, **Encoding**, **Zeilenende (`line_terminator`)**, **Quote-Char**, `skip_rows` sowie spaltenindex-abhängige `column_types` — werden **bewusst NICHT** als fester Import-Standard gespeichert, damit der automatische Sniffer jede fremde CSV weiterhin zuverlässig erkennt. Gespeichert werden ausschließlich stabile Nutzer-Präferenzen!
+
+* **Lösungsdesign & Teilpakete:**
+  1. **Qt-freies Konfigurationsmodul (`src/csv_editor/engine/user_config.py`):**
+     * Dataclass `UserConfig` mit klaren, stabilen Standardwerten, geladen/gespeichert als menschenlesbare JSON-Datei im Plattform-Config-Ordner (`%APPDATA%\PolarsGrid\config.json` unter Windows, `$XDG_CONFIG_HOME/PolarsGrid/config.json` bzw. `~/.config/PolarsGrid/config.json` unter Linux; in Tests über optionalen `path`-Parameter isolierbar).
+     * Atomares Speichern (`.part` + `os.replace()`) und fehlertolerantes Laden (unbekannte Keys ignorieren, fehlende oder ungültige Werte sicher auf Defaults zurücksetzen — niemals Absturz bei defekter `config.json`).
+     * **Enthaltene Einstellungen (bewusst kuratiert):**
+       * **Import-Präferenzen (dateiunabhängig — KEIN `delimiter`, KEIN `encoding`, KEIN `quote_char`, KEIN `line_terminator`, KEIN `skip_rows`):**
+         * `import_all_as_text: bool = False`
+         * `import_trim_whitespace: bool = False`
+         * `import_has_header: bool = True`
+         * `import_date_target_format: str = "YYYY-MM-DD"`
+       * **Export-Standards (für neue CSVs & Standard-Export-Dialog):**
+         * `export_delimiter: str = ";"`
+         * `export_encoding: str = "utf-8"`
+         * `export_quote_char: str = '"'`
+         * `export_line_terminator: ConcreteLineTerminator = "\r\n"` (bzw. plattformabhängig)
+         * `export_include_header: bool = True`
+       * **Ansicht & Engine:**
+         * `memory_mode: MemoryMode = "auto"`
+         * `memory_custom_budget_mb: int | None = None`
+         * `number_display_format: NumberDisplayFormat = "dot_only"`
+       * **Werkzeug-Präferenzen:**
+         * `text_to_cols_trim_whitespace: bool = False`
+         * `date_dialog_target_format: str = "TT.MM.JJJJ"`
+         * `date_dialog_locale: Literal["de", "en"] = "de"`
+     * Hilfsfunktionen: `default_config_path() -> Path`, `load_user_config(path: Path | None = None) -> UserConfig`, `save_user_config(cfg: UserConfig, path: Path | None = None) -> Path`, `reset_user_config(path: Path | None = None) -> UserConfig`.
+  2. **Direktes *„Als Standard speichern“* in Dialogen (`import_wizard.py`, `export_dialog.py`, `text_to_cols.py`):**
+     * **`ImportWizardDialog`:** Kleiner Button **„Als Standard speichern“** mit klarem Tooltip (*„Speichert Ihre Import-Präferenzen (Alles als Text, Leerzeichen trimmen, Kopfzeile, Datums-Zielformat). Trennzeichen, Encoding, Quote und Zeilenende bleiben dateiabhängig automatisch erkannt.“*). Beim Öffnen des Wizards werden zuerst die Sniffer-Werte für Trennzeichen/Encoding/Quote/EOL übernommen und anschließend die gespeicherten Nutzer-Präferenzen (`import_all_as_text`, `import_trim_whitespace`, `import_has_header`, `import_date_target_format`) angewendet.
+     * **`ExportDialog`:** Button **„Als Standard speichern“** speichert die gewählten Export-Defaults (`delimiter`, `encoding`, `quote_char`, `line_terminator`, `include_header`) in `UserConfig`; bei neuem Dokument (ohne bestehende Datei-Vorlage) lädt der Dialog diese Defaults automatisch.
+     * **`TextToColumnsDialog` / `DateFormatDialog`:** Übernehmen ihre gespeicherten Werkzeug-Defaults aus `UserConfig`.
+  3. **Zentraler Einstellungsdialog (`src/csv_editor/ui/dialogs/settings_dialog.py` & `main_window.py`):**
+     * Menüpunkt **Ansicht → Standard-Konfiguration…** (bzw. unter *Bearbeiten / Ansicht*).
+     * Übersichtliche Gruppen (*Import-Präferenzen*, *Export-Standards*, *Ansicht & Speicher*, *Werkzeuge*), ein expliziter Hinweis bei Import-Präferenzen, dass dateispezifische Dialektwerte (Trennzeichen, Encoding, EOL, Quote) stets automatisch erkannt werden.
+     * Buttons **„Auf Werkseinstellungen zurücksetzen“**, optional **„Konfiguration exportieren / importieren (.json)“** (für Team-Weitergabe/Backup) sowie sofortiges Live-Übernehmen von `memory_mode` und `number_display_format` im `MainWindow`.
+     * Saubere Synchronisation/Migration bestehender `QSettings`-Einträge (`memory_mode`, `number_display_format`) beim ersten Start.
+
+* **Akzeptanzkriterien:**
+  1. `UserConfig` liegt unter `src/csv_editor/engine/user_config.py` (100 % `PySide6`-frei), speichert atomar als JSON und lädt fehlertolerant bei fehlenden, korrupten oder unbekannten Schlüsseln.
+  2. **Sniffer-Garantie:** Gespeicherte Import-Defaults überschreiben **niemals** das automatisch erkannte Trennzeichen, Encoding, Quote-Zeichen oder Zeilenende einer neu geöffneten CSV — nur die stabilen Nutzer-Präferenzen (`all_as_text`, `trim_whitespace`, `has_header`, `import_date_target_format`) werden vorbelegt.
+  3. *„Als Standard speichern“* im Import-Assistenten und Export-Dialog sowie der zentrale Dialog *Standard-Konfiguration…* (inkl. *Auf Werkseinstellungen zurücksetzen*) persistieren Änderungen sauber und wirken beim nächsten Dialog-/App-Start.
+  4. Bestehende öffentliche Signaturen in `types.py` und `csv_engine.py` bleiben unverändert (`engine/` `PySide6`-frei, `ui/` `pyarrow`-frei).
+  5. Unit- und `pytest-qt`-Tests (Roundtrip, atomares Schreiben, defektes JSON, Sniffer-Schutz bei gespeicherter Import-Config, Export-Defaults, Reset auf Werkseinstellungen) sowie `pytest` und `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 26 (Persistente Nutzer-Standardkonfiguration)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 26) sowie `src/csv_editor/ui/main_window.py`, `src/csv_editor/ui/dialogs/import_wizard.py`, `src/csv_editor/ui/dialogs/export_dialog.py`, `src/csv_editor/ui/dialogs/text_to_cols.py` und `src/csv_editor/ui/dialogs/date_format_dialog.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 26 (Persistente Nutzer-Standardkonfiguration):
+
+1. Qt-freie `UserConfig` (`src/csv_editor/engine/user_config.py`):
+   - Implementiere `UserConfig` mit `default_config_path()`, `load_user_config()`, `save_user_config()` (atomar via `.part` + `os.replace()`) und `reset_user_config()`.
+   - Speichere beim Import AUSSCHLIESSLICH stabile Nutzer-Präferenzen (`import_all_as_text`, `import_trim_whitespace`, `import_has_header`, `import_date_target_format`) — ausdrücklich KEIN Trennzeichen, Encoding, Quote-Char, Zeilenende, `skip_rows` oder `column_types`.
+   - Speichere zusätzlich Export-Defaults (`delimiter`, `encoding`, `quote_char`, `line_terminator`, `include_header`), Ansichts-/Speicher-Einstellungen (`memory_mode`, `memory_custom_budget_mb`, `number_display_format`) und Werkzeug-Defaults (`text_to_cols_trim_whitespace`, `date_dialog_target_format`, `date_dialog_locale`).
+
+2. Dialoge & `MainWindow` (`import_wizard.py`, `export_dialog.py`, `settings_dialog.py`, `main_window.py`):
+   - Ergänze „Als Standard speichern“ im `ImportWizardDialog` (mit Hinweis, dass dateispezifische Dialektwerte automatisch erkannt bleiben) und im `ExportDialog`.
+   - Erstelle `SettingsDialog` (`src/csv_editor/ui/dialogs/settings_dialog.py`) erreichbar über das Hauptmenü, inkl. „Auf Werkseinstellungen zurücksetzen“ und optionalem JSON-Import/Export, und wende gespeicherte Defaults beim Öffnen der jeweiligen Dialoge bzw. beim App-Start an.
+
+3. Schreibe umfassende Tests (`tests/test_user_config.py`) für JSON-Roundtrip, Fehlertoleranz, Sniffer-Schutz (Trennzeichen/Encoding werden nicht überschrieben), Dialog-Vorbelegung, Reset und `MainWindow`-Integration; führe `pytest` und `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 27 (UX-Upgrade, ~2–3 h): Regex-Filter in den Spaltenfiltern (wie in LibreOffice Calc)
+
+* **Motivation & Ausgangslage:**
+  * Der Autofilter (`src/csv_editor/ui/dialogs/autofilter.py`) bietet Wertelisten und einfache Textbedingungen. LibreOffice Calc erlaubt im Standardfilter zusätzlich die Option **„Reguläre Ausdrücke“** (z. B. `^ABC.*\d{3}$`), um komplexe Muster zu filtern.
+* **Lösungsdesign & Teilpakete:**
+  1. **Engine (`types.py`, `operations.py`, `csv_engine.py`):** Neuer Filter-Operator `regex` (abwärtskompatibel, ohne bestehende Felder/Signaturen umzubenennen), optional mit Flag für Groß-/Kleinschreibung. Auswertung batchweise (`BATCH_SIZE = 65_536`) mit Projektions-Pushdown über Polars `str.contains(pattern)`; Overlay-Edits und eingefügte Zeilen werden berücksichtigt. Ungültige Muster werden vor der Ausführung validiert und liefern eine verständliche Fehlermeldung (kein Absturz); `CancelToken` und Fortschritt wie bei bestehenden Filtern.
+  2. **UI (`autofilter.py`, `main_window.py`):** Bedingung *„Entspricht Regex“* (und *„Entspricht Regex nicht“*) mit Eingabefeld, Checkbox *„Groß-/Kleinschreibung“*, Live-Validierung des Musters (rote Markierung + Hinweistext) und Kennzeichnung aktiver Regex-Filter im Spaltenkopf bzw. in der Filter-Statusanzeige. Ausführung asynchron im `QThreadPool`, kein Voll-Scan auf dem Main-Thread.
+  3. **Rezepte:** Regex-Filter werden als `RecipeStep` aufgezeichnet und lassen sich über den `RecipeRunner` wiedergeben.
+* **Akzeptanzkriterien:**
+  1. Der Autofilter bietet *Regex*-Bedingungen (inkl. Negation und Case-Option); Treffer entsprechen `re`/Polars-Semantik.
+  2. Ungültige Regex wird abgefangen und angezeigt; kombinierbar mit anderen Filtern, Sortierung, Undo/Redo und „Angezeigte/Versteckte Reihen löschen“.
+  3. Läuft batchweise und asynchron innerhalb der RAM-Limits; `engine/` bleibt `PySide6`-frei, `ui/` bleibt `pyarrow`-frei.
+  4. Engine- und `pytest-qt`-Tests (Muster, Negation, Case, ungültiges Muster, Kombination mit Filtern, Rezept-Replay) sowie `ruff check` laufen grün.
+
+#### Copy-Paste-Prompt für Phase 27 (Regex-Filter)
+```text
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 27) sowie `src/csv_editor/ui/dialogs/autofilter.py`, `src/csv_editor/engine/types.py` (`FilterCondition`), `src/csv_editor/engine/operations.py` (`_build_filter_expr`) und `src/csv_editor/engine/recipe.py`.
+WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um (nur Erweiterungen mit Default-Werten)! Halte `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
+
+Aufgabe – Implementiere Phase 27 (Regex-Filter wie LibreOffice Calc „Reguläre Ausdrücke“):
+1. Engine: Neuer Operator `regex` (+ Negation, Case-Option) in `FilterCondition`/`_build_filter_expr` via Polars `str.contains`, batchweise, mit Validierung ungültiger Muster.
+2. UI: Bedingung „Entspricht Regex“ im Autofilter inkl. Live-Validierung, Case-Checkbox und Anzeige aktiver Regex-Filter; asynchrone Ausführung.
+3. Rezepte: Aufzeichnung/Replay als `RecipeStep`.
+4. Schreibe Engine- und `pytest-qt`-Tests und führe `pytest` sowie `ruff check` aus, bis alles grün ist.
+```
+
+---
+
+### Phase 28 (Internationalisierung / i18n, ~1–2 Tage): Mehrsprachigkeit (DE / EN & erweiterbare JSON-Sprachdateien, Sprachwechsel mit Neustart)
+
+* **Motivation & Ausgangslage:**
+  * Aktuell sind sämtliche UI-Texte (Menüs, Werkzeugleiste, Kontextmenüs, alle Dialoge, Statusleiste) sowie Engine-Meldungen (Fortschrittstexte, Fehlermeldungen, Undo-Beschreibungen, Rezept-Labels, Dropdown-Optionen) direkt als deutsche Strings im Code hinterlegt.
   * Damit PolarsGrid international einsetzbar wird (zuerst **Deutsch + Englisch**, später beliebig viele weitere Sprachen mit minimalem Aufwand), sollen alle sichtbaren Texte zentral über ein schlankes, Qt-freies Übersetzungssystem bezogen werden.
+  * **Leichte Pflege für Sprach-Ergänzungen & spätere UI-Änderungen (Design-Priorität):** Die Umsetzung soll von Anfang an so klar strukturiert und entkoppelt sein, dass sich später sowohl **weitere Sprachen bzw. Sprach-Ergänzungen** (z. B. durch einfaches Ablegen oder Ergänzen einer `<lang>.json`-Datei inkl. automatischer Erkennung) als auch **spätere UI-Änderungen** (neue, geänderte oder entfernte Dialoge, Buttons, Menüs und Texte) unkompliziert und nachvollziehbar nachtragen lassen — durch eine eindeutige, nach UI-Bereichen gegliederte Schlüssel-Konvention, sicheren Fallback auf die Standardsprache bei noch fehlenden Einträgen sowie automatisierte Prüfungen auf fehlende/verwaiste Schlüssel und Platzhalter.
   * **Bewusste Architektur-Entscheidung (Neustart bei Sprachwechsel):** Eine Änderung der Sprache **erzwingt einen sauberen Neustart der Anwendung** (kein komplexes Live-`retranslate_ui()` über alle offenen Widgets/Menüs nötig). Das hält die UI-Schicht schlank und fehlerfrei.
 
 * **Lösungsdesign & Teilpakete:**
   1. **Qt-freies i18n-Modul (`src/csv_editor/i18n.py` + `src/csv_editor/locales/*.json`):**
      * Strikte Einhaltung der `AGENTS.md`-Regel: **kein `PySide6`-Import** in `i18n.py` oder unter `src/csv_editor/engine/`, sodass sowohl die Desktop-GUI als auch die Headless-CLI (`csv-editor run`) dieselben Sprachdateien nutzen.
      * Zentrale API:
-       * `t(key: str, **kwargs: Any) -> str` (mit sicherem Fallback-Kette: aktive Sprache → `"de"` → `key` selbst, niemals Absturz bei fehlendem Key).
-       * `set_language(lang_code: str) -> None`, `get_language() -> str`, `available_languages() -> list[tuple[str, str]]`.
-     * Sprachdateien als leicht wartbare JSON-Dateien (`src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`), sodass jede weitere Sprache (z. B. `fr.json`, `es.json`) ohne Code-Änderungen ergänzt werden kann.
+       * `t(key: str, **kwargs: Any) -> str` (mit sicherer Fallback-Kette: aktive Sprache → `"de"` → `key` selbst, niemals Absturz bei fehlendem Key).
+       * `set_language(lang_code: str) -> None`, `get_language() -> str`, `available_languages() -> list[tuple[str, str]]` (erkennt vorhandene `locales/*.json`-Dateien samt Sprach-Metadaten automatisch, sodass neue Sprachen ohne Code-Änderungen im Menü erscheinen).
+     * Sprachdateien als leicht wartbare, logisch nach UI-Bereich/Dialog gegliederte JSON-Dateien (`src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`), sodass sowohl neue Sprachen (z. B. `fr.json`, `es.json`) als auch neue UI-Elemente/Dialoge klar strukturiert und ohne Seiteneffekte ergänzt werden können.
      * `pyproject.toml` / PyInstaller-Konfiguration stellt sicher, dass `locales/*.json` im Wheel und im Bundle mitverpackt werden.
   2. **Extraktion aller UI- & Engine-Strings:**
-     * **UI (`src/csv_editor/ui/`):** Menüs, Toolbar-Labels/Tooltips, Statusleiste, Spalten-/Zeilen-Kontextmenüs sowie alle Dialoge (`import_wizard.py`, `export_dialog.py`, `autofilter.py`, `sort_dialog.py`, `find_replace.py`, `mass_ops.py`, `text_to_cols.py`, `python_calc.py`, `mojibake_repair.py`, `date_format_dialog.py`, `column_type_dialog.py`, `recipe_panel.py`).
+     * **UI (`src/csv_editor/ui/`):** Menüs, Toolbar-Labels/Tooltips, Statusleiste, Spalten-/Zeilen-Kontextmenüs sowie alle Dialoge (`import_wizard.py`, `export_dialog.py`, `autofilter.py`, `sort_dialog.py`, `find_replace.py`, `mass_ops.py`, `text_to_cols.py`, `python_calc.py`, `mojibake_repair.py`, `date_format_dialog.py`, `column_type_dialog.py`, `recipe_panel.py`, `settings_dialog.py`).
      * **Engine (`src/csv_editor/engine/`):** Fortschrittsmeldungen, Fehlermeldungen, Undo-Beschreibungen, Rezept-Labels sowie dynamische Option-Labels (z. B. `IMPORT_COLUMN_TYPE_OPTIONS`, `COLUMN_TARGET_TYPE_OPTIONS`, `SOURCE_MODE_OPTIONS`).
      * **Qt-Standarddialoge:** Beim App-Start in `main.py` zusätzlich den passenden `QTranslator` (`qtbase_<lang>`) laden, damit System-Buttons (`OK`, `Abbrechen`, `Datei öffnen`) konsistent übersetzt erscheinen.
   3. **Sprachauswahl & erzwungener Neustart (`src/csv_editor/ui/main_window.py`, `src/csv_editor/main.py`):**
-     * Menüpunkt **Ansicht / Einstellungen → Sprache** (exklusive `QActionGroup` mit z. B. `Deutsch`, `English`), persistent gespeichert über `QSettings("CsvEditor", "CsvEditor")` unter `"ui_language"` (Default `"de"`).
+     * Menüpunkt **Ansicht / Einstellungen → Sprache** (exklusive `QActionGroup` mit z. B. `Deutsch`, `English` — dynamisch aus `available_languages()` befüllt), persistent gespeichert über `QSettings("CsvEditor", "CsvEditor")` unter `"ui_language"` (Default `"de"`).
      * **Erzwungener Neustart bei Sprachwechsel:**
        * Wählt der Nutzer eine andere Sprache, wird ein klarer Dialog angezeigt (*„Sprachänderung erfordert einen Neustart – jetzt neu starten?“* mit **„Jetzt neu starten“** und **„Abbrechen“**).
        * Bei *Abbrechen* bleibt die bisherige Sprache unverändert (kein inkonsistenter Mischzustand).
@@ -1736,28 +1844,29 @@ Aufgabe – Implementiere Phase 25 (Option „Leerzeichen trimmen“ beim CSV-Im
 
 * **Akzeptanzkriterien:**
   1. Keine bestehenden öffentlichen Klassen-, Feld- oder Methodensignaturen in `types.py` oder `csv_engine.py` werden umbenannt; `engine/` und `i18n.py` bleiben 100 % `PySide6`-frei, `ui/` bleibt `pyarrow`-frei.
-  2. Alle Schlüssel in `locales/de.json` und `locales/en.json` sind 1:1 deckungsgleich (inkl. identischer Format-Platzhalter), automatisiert durch einen Unit-Test geprüft.
+  2. Alle Schlüssel in `locales/de.json` und `locales/en.json` sind 1:1 deckungsgleich (inkl. identischer Format-Platzhalter), automatisiert durch einen Unit-Test geprüft; neue `locales/<lang>.json`-Dateien werden von `available_languages()` automatisch erkannt und UI-Texte folgen einer klaren, leicht erweiterbaren Schlüsselstruktur.
   3. Beim Start mit gespeicherter Sprache `"en"` erscheinen Hauptfenster, Menüs, Toolbar, Dialoge, Statusleiste und Engine-Meldungen durchgängig auf Englisch (inkl. Qt-Standarddialogen).
   4. Das Ändern der Sprache im Menü erzwingt einen sauberen Neustart (mit Schutz ungespeicherter Änderungen und Lockfile-Freigabe; bei Abbruch bleibt die alte Sprache aktiv).
   5. Alle bestehenden und neuen `pytest`-Tests sowie `ruff check` laufen vollständig grün.
 
-#### Copy-Paste-Prompt für Phase TBD (Internationalisierung / i18n)
+#### Copy-Paste-Prompt für Phase 28 (Internationalisierung / i18n)
 ```text
-Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase TBD: „Internationalisierung / i18n“) sowie `src/csv_editor/main.py`, `src/csv_editor/ui/main_window.py` und `pyproject.toml`.
+Kontext: Lies zuerst `AGENTS.md` und `IMPLEMENTATION_PLAN.md` (Abschnitt 5, Phase 28: „Internationalisierung / i18n“) sowie `src/csv_editor/main.py`, `src/csv_editor/ui/main_window.py` und `pyproject.toml`.
 WICHTIG: Benenne KEINE bestehenden öffentlichen Klassen, Felder oder Methodensignaturen in `types.py` oder `csv_engine.py` um! Halte `src/csv_editor/i18n.py` und `src/csv_editor/engine/` komplett frei von `PySide6` und `src/csv_editor/ui/` komplett frei von `pyarrow`.
 
-Aufgabe – Implementiere Phase TBD (Mehrsprachigkeit DE / EN mit erzwungenem Neustart beim Sprachwechsel):
+Aufgabe – Implementiere Phase 28 (Mehrsprachigkeit DE / EN mit erzwungenem Neustart beim Sprachwechsel, leicht pflegbar für Sprach-Ergänzungen & spätere UI-Änderungen):
 
-1. Qt-freie i18n-Infrastruktur (`src/csv_editor/i18n.py`, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`):
-   - Implementiere `t(key: str, **kwargs) -> str`, `set_language(lang: str)`, `get_language() -> str` und `available_languages()` mit sicherem Fallback auf `"de"` bzw. `key`.
+1. Qt-freie, leicht pflegbare i18n-Infrastruktur (`src/csv_editor/i18n.py`, `src/csv_editor/locales/de.json`, `src/csv_editor/locales/en.json`):
+   - Implementiere `t(key: str, **kwargs) -> str`, `set_language(lang: str)`, `get_language() -> str` und `available_languages()` (dynamische Erkennung aller `locales/*.json`-Dateien) mit sicherem Fallback auf `"de"` bzw. `key`.
+   - Strukturiere die Übersetzungsschlüssel klar nach UI-Bereichen/Dialogen und Engine-Modulen, damit sich später sowohl Sprach-Ergänzungen (weitere Sprachen / fehlende Texte) als auch spätere UI-Änderungen (neue, geänderte oder entfernte Elemente) unkompliziert nachtragen lassen — inkl. Test-Prüfung auf fehlende, verwaiste oder platzhalter-inkonsistente Schlüssel über alle `locales/*.json`-Dateien hinweg.
    - Stelle in `pyproject.toml` sicher, dass `locales/*.json` als Paketdaten enthalten sind.
 
 2. Extrahiere alle sichtbaren deutschen Strings aus `src/csv_editor/ui/` und benutzerrelevanten Meldungen in `src/csv_editor/engine/` in `de.json` und übersetze sie vollständig nach `en.json`.
    - Lade beim GUI-Start in `src/csv_editor/main.py` zuerst die gespeicherte Sprache aus `QSettings("CsvEditor", "CsvEditor")` (`"ui_language"`, Default `"de"`), setze sie via `set_language(...)` und lade zusätzlich `qtbase_<lang>` per `QTranslator`.
 
 3. Sprachwechsel mit erzwungenem Neustart (`src/csv_editor/ui/main_window.py`):
-   - Ergänze das Untermenü „Sprache / Language“ unter Einstellungen/Ansicht.
+   - Ergänze das Untermenü „Sprache / Language“ unter Einstellungen/Ansicht (dynamisch gespeist aus `available_languages()`).
    - Bei Auswahl einer neuen Sprache: zeige Bestätigungsdialog („Neustart erforderlich“ -> „Jetzt neu starten“ / „Abbrechen“). Bei Abbruch alte Sprache belassen; bei Bestätigung ggf. ungespeicherte Änderungen abfragen, neue Sprache in `QSettings` speichern, Lockfile & Engine sauber schließen und Anwendung sauber neu starten.
 
-4. Schreibe Tests (`tests/test_i18n.py`) für Key-/Platzhalter-Parität zwischen `de.json` und `en.json`, `t()`-Fallback, englisches Rendering von `MainWindow` & Dialogen sowie den Neustart-/Abbruch-Workflow (gemockter Relaunch); führe `pytest` und `ruff check` aus, bis alles grün ist.
+4. Schreibe Tests (`tests/test_i18n.py`) für Key-/Platzhalter-Parität zwischen `de.json` und `en.json`, automatische Spracherkennung, `t()`-Fallback, englisches Rendering von `MainWindow` & Dialogen sowie den Neustart-/Abbruch-Workflow (gemockter Relaunch); führe `pytest` und `ruff check` aus, bis alles grün ist.
 ```

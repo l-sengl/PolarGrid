@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from csv_editor.i18n import t
+
 if TYPE_CHECKING:
     import polars as pl
 
@@ -42,6 +44,7 @@ FilterOperator = Literal[
     "starts_with",
     "ends_with",
     "regex",
+    "not_regex",
     "gt",
     "gte",
     "lt",
@@ -117,7 +120,7 @@ class CancelToken:
 
     def raise_if_cancelled(self) -> None:
         if self._event.is_set():
-            raise OperationCancelledError("Operation wurde abgebrochen.")
+            raise OperationCancelledError(t("engine.common.cancelled"))
 
 
 @dataclass(slots=True)
@@ -134,6 +137,7 @@ class CsvImportConfig:
     all_as_text: bool = False
     column_types: dict[int, ImportColumnType] = field(default_factory=dict)
     import_date_target_format: str = "YYYY-MM-DD"
+    trim_whitespace: bool = False
 
 
 @dataclass(slots=True)

@@ -158,20 +158,21 @@ def test_sniffer_utf8_split_multibyte_at_256kb_boundary(tmp_csv_dir: Path) -> No
 
 
 @pytest.mark.parametrize(
-    ("eol", "expected_opt", "expected_display"),
+    ("name", "eol", "expected_opt", "expected_display"),
     [
-        ("\r\n", "\r\n", r"CRLF (\r\n)"),
-        ("\n", "\n", r"LF (\n)"),
-        ("\r", "\r", r"CR (\r)"),
+        ("crlf", "\r\n", "\r\n", r"CRLF (\r\n)"),
+        ("lf", "\n", "\n", r"LF (\n)"),
+        ("cr", "\r", "\r", r"CR (\r)"),
     ],
 )
 def test_sniffer_detects_eol_quote_aware(
     tmp_csv_dir: Path,
+    name: str,
     eol: str,
     expected_opt: str,
     expected_display: str,
 ) -> None:
-    p = tmp_csv_dir / f"eol_{repr(eol)}.csv"
+    p = tmp_csv_dir / f"eol_{name}.csv"
     # Embed an internal '\n' inside a quoted cell; must NOT be misclassified as mixed EOL
     rows = [
         "a;b;c",
@@ -203,6 +204,7 @@ def test_sniffer_detects_single_quote_and_supports_overrides(tmp_csv_dir: Path) 
         "2,'foo, bar',20\n"
         "3,'baz, qux',30\n",
         encoding="utf-8",
+        newline="\n",
     )
 
     override = CsvImportConfig(

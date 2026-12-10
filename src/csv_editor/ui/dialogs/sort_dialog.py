@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.types import ColumnRef, SortSpec, excel_col_name
+from csv_editor.i18n import t
 
 
 class _SortLevelRow(QWidget):
@@ -39,15 +40,15 @@ class _SortLevelRow(QWidget):
             self.col_combo.addItem(f"{excel_col_name(idx)}: {col.name}", col.col_id)
 
         self.dir_combo = QComboBox(self)
-        self.dir_combo.addItem("Aufsteigend (A→Z / 0→9)", False)
-        self.dir_combo.addItem("Absteigend (Z→A / 9→0)", True)
+        self.dir_combo.addItem(t("dialogs.sort.asc"), False)
+        self.dir_combo.addItem(t("dialogs.sort.desc"), True)
 
-        self.nulls_last_check = QCheckBox("Leere ans Ende", self)
+        self.nulls_last_check = QCheckBox(t("dialogs.sort.nulls_last"), self)
         self.nulls_last_check.setChecked(True)
 
         self.remove_btn = QPushButton("✕", self)
         self.remove_btn.setFixedWidth(28)
-        self.remove_btn.setToolTip("Ebene entfernen")
+        self.remove_btn.setToolTip(t("dialogs.sort.remove_level_tooltip"))
         self.remove_btn.clicked.connect(lambda: on_remove(self))
 
         layout.addWidget(self.col_combo, 2)
@@ -84,7 +85,7 @@ class SortDialog(QDialog):
         self._columns = list(columns)
         self._rows: list[_SortLevelRow] = []
 
-        self.setWindowTitle("Mehrspaltig sortieren")
+        self.setWindowTitle(t("dialogs.sort.title"))
         self.setMinimumWidth(520)
         self.setMinimumHeight(300)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -92,7 +93,7 @@ class SortDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        header_lbl = QLabel("Sortierreihenfolge (von oben nach unten):", self)
+        header_lbl = QLabel(t("dialogs.sort.order_label"), self)
         root.addWidget(header_lbl)
 
         scroll = QScrollArea(self)
@@ -104,9 +105,9 @@ class SortDialog(QDialog):
         root.addWidget(scroll, 1)
 
         add_row = QHBoxLayout()
-        self._add_btn = QPushButton("+ Ebene hinzufügen", self)
+        self._add_btn = QPushButton(t("dialogs.sort.add_level"), self)
         self._add_btn.clicked.connect(lambda: self.add_level())
-        self._clear_btn = QPushButton("Sortierung aufheben", self)
+        self._clear_btn = QPushButton(t("dialogs.sort.clear_sort"), self)
         self._clear_btn.clicked.connect(self._on_clear_all)
         add_row.addWidget(self._add_btn)
         add_row.addWidget(self._clear_btn)
@@ -115,9 +116,9 @@ class SortDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        cancel_btn = QPushButton("Abbrechen", self)
+        cancel_btn = QPushButton(t("common.cancel"), self)
         cancel_btn.clicked.connect(self.reject)
-        apply_btn = QPushButton("Sortieren", self)
+        apply_btn = QPushButton(t("dialogs.sort.sort_btn"), self)
         apply_btn.setDefault(True)
         apply_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)

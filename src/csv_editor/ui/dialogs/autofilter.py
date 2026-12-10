@@ -4,7 +4,7 @@ Supports:
 - Searchable value checklist (up to 1,000 distinct values + overflow notice)
 - `(Leer)` / `(Nicht leer)` quick filters
 - Condition filters (`contains`, `not_contains`, `equals`, `not_equals`,
-  `starts_with`, `ends_with`, `regex`, `gt`, `gte`, `lt`, `lte`, `between`)
+  `starts_with`, `ends_with`, `regex`, `not_regex`, `gt`, `gte`, `lt`, `lte`, `between`)
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import FilterCondition, FilterOperator
+from csv_editor.i18n import t
 
 _CONDITION_OPERATORS: list[tuple[str, FilterOperator | None]] = [
     ("Kein Bedingungsfilter", None),
@@ -38,7 +40,8 @@ _CONDITION_OPERATORS: list[tuple[str, FilterOperator | None]] = [
     ("ist ungleich (!=)", "not_equals"),
     ("beginnt mit", "starts_with"),
     ("endet mit", "ends_with"),
-    ("Regulärer Ausdruck (Regex)", "regex"),
+    ("Entspricht Regex", "regex"),
+    ("Entspricht Regex nicht", "not_regex"),
     ("größer als (>)", "gt"),
     ("größer gleich (>=)", "gte"),
     ("kleiner als (<)", "lt"),
@@ -49,6 +52,27 @@ _CONDITION_OPERATORS: list[tuple[str, FilterOperator | None]] = [
 ]
 
 EMPTY_LABEL: str = "(Leer)"
+
+
+def _get_condition_operators() -> list[tuple[str, FilterOperator | None]]:
+    return [
+        (t("dialogs.autofilter.op_none"), None),
+        (t("dialogs.autofilter.op_contains"), "contains"),
+        (t("dialogs.autofilter.op_not_contains"), "not_contains"),
+        (t("dialogs.autofilter.op_equals"), "equals"),
+        (t("dialogs.autofilter.op_not_equals"), "not_equals"),
+        (t("dialogs.autofilter.op_starts_with"), "starts_with"),
+        (t("dialogs.autofilter.op_ends_with"), "ends_with"),
+        (t("dialogs.autofilter.op_regex"), "regex"),
+        (t("dialogs.autofilter.op_not_regex"), "not_regex"),
+        (t("dialogs.autofilter.op_gt"), "gt"),
+        (t("dialogs.autofilter.op_gte"), "gte"),
+        (t("dialogs.autofilter.op_lt"), "lt"),
+        (t("dialogs.autofilter.op_lte"), "lte"),
+        (t("dialogs.autofilter.op_between"), "between"),
+        (t("dialogs.autofilter.op_is_empty"), "is_empty"),
+        (t("dialogs.autofilter.op_not_empty"), "not_empty"),
+    ]
 
 
 class AutoFilterDialog(QDialog):
@@ -70,8 +94,10 @@ class AutoFilterDialog(QDialog):
         self._has_more = has_more
         self._cleared = False
         self._inclusion_mode = False
+        self._regex_error: str | None = None
+        self._regex_warning: str | None = None
 
-        self.setWindowTitle(f"Autofilter: {col_name}")
+        self.setWindowTitle(t("dialogs.autofilter.title", col=col_name))
         self.setMinimumWidth(380)
         self.setMinimumHeight(480)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -80,41 +106,61 @@ class AutoFilterDialog(QDialog):
         layout.setSpacing(8)
 
         # --- Condition filter group ---
-        cond_group = QGroupBox("Bedingungsfilter", self)
+        cond_group = QGroupBox(t("dialogs.autofilter.group_condition"), self)
         cond_layout = QVBoxLayout(cond_group)
 
         self._op_combo = QComboBox(cond_group)
-        for label, op in _CONDITION_OPERATORS:
+        for label, op in _get_condition_operators():
             self._op_combo.addItem(label, op)
         self._op_combo.currentIndexChanged.connect(self._update_condition_inputs)
         cond_layout.addWidget(self._op_combo)
 
         val_row = QHBoxLayout()
         self._val1_edit = QLineEdit(cond_group)
-        self._val1_edit.setPlaceholderText("Wert...")
+        self._val1_edit.setPlaceholderText(t("dialogs.autofilter.value_placeholder"))
+        self._val1_edit.textChanged.connect(self._validate_regex_input)
         self._val2_edit = QLineEdit(cond_group)
-        self._val2_edit.setPlaceholderText("Bis-Wert...")
+        self._val2_edit.setPlaceholderText(t("dialogs.autofilter.value2_placeholder"))
         val_row.addWidget(self._val1_edit)
         val_row.addWidget(self._val2_edit)
         cond_layout.addLayout(val_row)
 
-        self._case_check = QCheckBox("Groß-/Kleinschreibung beachten", cond_group)
+        self._regex_error_label = QLabel("", cond_group)
+        self._regex_error_label.setWordWrap(True)
+        self._regex_error_label.setStyleSheet(
+            "QLabel { color: #FFFFFF; background-color: #B71C1C; "
+            "padding: 4px 6px; border-radius: 3px; font-size: 11px; }"
+        )
+        self._regex_error_label.setVisible(False)
+        cond_layout.addWidget(self._regex_error_label)
+
+        self._regex_warning_label = QLabel("", cond_group)
+        self._regex_warning_label.setWordWrap(True)
+        self._regex_warning_label.setStyleSheet(
+            "QLabel { color: #FFFFFF; background-color: #B45309; "
+            "padding: 4px 6px; border-radius: 3px; font-size: 11px; }"
+        )
+        self._regex_warning_label.setVisible(False)
+        cond_layout.addWidget(self._regex_warning_label)
+
+        self._case_check = QCheckBox(t("dialogs.autofilter.case_sensitive"), cond_group)
+        self._case_check.toggled.connect(self._validate_regex_input)
         cond_layout.addWidget(self._case_check)
         layout.addWidget(cond_group)
 
         # --- Value list group ---
-        values_group = QGroupBox("Werte filtern", self)
+        values_group = QGroupBox(t("dialogs.autofilter.group_values"), self)
         values_layout = QVBoxLayout(values_group)
 
         self._search_edit = QLineEdit(values_group)
-        self._search_edit.setPlaceholderText("Werte suchen...")
+        self._search_edit.setPlaceholderText(t("dialogs.autofilter.search_placeholder"))
         self._search_edit.textChanged.connect(self._filter_value_list)
         values_layout.addWidget(self._search_edit)
 
         quick_row = QHBoxLayout()
-        self._select_all_btn = QPushButton("Alle auswählen", values_group)
+        self._select_all_btn = QPushButton(t("common.select_all"), values_group)
         self._select_all_btn.clicked.connect(lambda: self._set_visible_checked(True))
-        self._select_none_btn = QPushButton("Keine auswählen", values_group)
+        self._select_none_btn = QPushButton(t("common.select_none"), values_group)
         self._select_none_btn.clicked.connect(lambda: self._set_visible_checked(False))
         quick_row.addWidget(self._select_all_btn)
         quick_row.addWidget(self._select_none_btn)
@@ -125,8 +171,7 @@ class AutoFilterDialog(QDialog):
 
         if has_more:
             notice = QLabel(
-                f"Hinweis: Es werden die ersten {len(self._distinct_values):,} "
-                "eindeutigen Werte angezeigt.",
+                t("dialogs.autofilter.overflow_notice", count=len(self._distinct_values)),
                 values_group,
             )
             notice.setWordWrap(True)
@@ -137,11 +182,11 @@ class AutoFilterDialog(QDialog):
 
         # --- Action buttons ---
         btn_row = QHBoxLayout()
-        self._clear_btn = QPushButton("Filter entfernen", self)
+        self._clear_btn = QPushButton(t("dialogs.autofilter.clear_filter"), self)
         self._clear_btn.clicked.connect(self._on_clear)
-        self._cancel_btn = QPushButton("Abbrechen", self)
+        self._cancel_btn = QPushButton(t("common.cancel"), self)
         self._cancel_btn.clicked.connect(self.reject)
-        self._apply_btn = QPushButton("Anwenden", self)
+        self._apply_btn = QPushButton(t("common.apply"), self)
         self._apply_btn.setDefault(True)
         self._apply_btn.clicked.connect(self._on_apply)
 
@@ -170,9 +215,10 @@ class AutoFilterDialog(QDialog):
                 self._inclusion_mode = False
                 break
 
+        empty_label = t("dialogs.autofilter.empty_label")
         self._value_list.clear()
         for val in self._distinct_values:
-            display = EMPTY_LABEL if val == "" else val
+            display = empty_label if val == "" else val
             item = QListWidgetItem(display, self._value_list)
             item.setData(Qt.ItemDataRole.UserRole, val)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -199,12 +245,70 @@ class AutoFilterDialog(QDialog):
             self._case_check.setChecked(cond.case_sensitive)
             break
 
+    @property
+    def regex_error(self) -> str | None:
+        """Current live-validation error message for regex conditions, or None if valid."""
+        return self._regex_error
+
+    @property
+    def regex_warning(self) -> str | None:
+        """Non-blocking performance warning when a regex falls back to Python `re`."""
+        return self._regex_warning
+
+    @property
+    def is_regex_valid(self) -> bool:
+        """Return True when the current regex input is valid (or no regex operator is active)."""
+        return self._regex_error is None
+
+    def _validate_regex_input(self) -> None:
+        op: FilterOperator | None = self._op_combo.currentData()
+        pattern = self._val1_edit.text()
+        if op in ("regex", "not_regex") and pattern != "":
+            cs = self._case_check.isChecked()
+            err = CsvEngine.validate_regex_pattern(pattern, case_sensitive=cs)
+            if err is not None:
+                self._regex_error = err
+                self._regex_warning = None
+                self._val1_edit.setStyleSheet("QLineEdit { border: 1.5px solid #D32F2F; }")
+                self._regex_error_label.setText(err)
+                self._regex_error_label.setVisible(True)
+                self._regex_warning_label.setText("")
+                self._regex_warning_label.setVisible(False)
+                self._apply_btn.setEnabled(False)
+                return
+
+            warn = CsvEngine.get_regex_fallback_warning(pattern, case_sensitive=cs)
+            if warn is not None:
+                self._regex_error = None
+                self._regex_warning = warn
+                self._val1_edit.setStyleSheet("QLineEdit { border: 1.5px solid #F57C00; }")
+                self._regex_error_label.setText("")
+                self._regex_error_label.setVisible(False)
+                self._regex_warning_label.setText(warn)
+                self._regex_warning_label.setVisible(True)
+                self._apply_btn.setEnabled(True)
+                return
+
+        self._regex_error = None
+        self._regex_warning = None
+        self._val1_edit.setStyleSheet("")
+        self._regex_error_label.setText("")
+        self._regex_error_label.setVisible(False)
+        self._regex_warning_label.setText("")
+        self._regex_warning_label.setVisible(False)
+        self._apply_btn.setEnabled(True)
+
     def _update_condition_inputs(self) -> None:
         op = self._op_combo.currentData()
         needs_val1 = op is not None and op not in ("is_empty", "not_empty")
         needs_val2 = op == "between"
         self._val1_edit.setEnabled(needs_val1)
         self._val1_edit.setVisible(needs_val1)
+        self._val1_edit.setPlaceholderText(
+            t("dialogs.autofilter.regex_placeholder")
+            if op in ("regex", "not_regex")
+            else t("dialogs.autofilter.value_placeholder")
+        )
         self._val2_edit.setEnabled(needs_val2)
         self._val2_edit.setVisible(needs_val2)
         self._case_check.setEnabled(
@@ -217,8 +321,10 @@ class AutoFilterDialog(QDialog):
                 "starts_with",
                 "ends_with",
                 "regex",
+                "not_regex",
             )
         )
+        self._validate_regex_input()
 
     def _filter_value_list(self, text: str) -> None:
         needle = text.strip().lower()
@@ -248,8 +354,17 @@ class AutoFilterDialog(QDialog):
             if not v1 or not v2:
                 QMessageBox.warning(
                     self,
-                    "Unvollständiger Bereich",
-                    "Bitte geben Sie für 'zwischen' sowohl den Start- als auch den Bis-Wert ein.",
+                    t("dialogs.autofilter.incomplete_range_title"),
+                    t("dialogs.autofilter.incomplete_range_msg"),
+                )
+                return
+        if op in ("regex", "not_regex"):
+            self._validate_regex_input()
+            if self._regex_error is not None:
+                QMessageBox.warning(
+                    self,
+                    t("dialogs.autofilter.invalid_regex_title"),
+                    self._regex_error,
                 )
                 return
         self.accept()

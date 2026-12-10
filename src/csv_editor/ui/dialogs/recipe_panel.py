@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.recipe import Recipe, RecipeStep, format_recipe_as_prompt
+from csv_editor.i18n import t
 
 
 class _TemplateDropZone(QLabel):
@@ -34,7 +35,7 @@ class _TemplateDropZone(QLabel):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(
-            "Vorlagen-Dropzone: Neue CSV-Datei hierher ziehen, um dieses Rezept direkt auszuführen",
+            t("dialogs.recipe_panel.dropzone"),
             parent,
         )
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -82,7 +83,7 @@ class RecipePanelDialog(QDialog):
         self._base_recipe = recipe
         self._steps: list[RecipeStep] = list(recipe.steps)
 
-        self.setWindowTitle("Rezept & Automatisierung (1-Klick-Vorlagen & Headless-CLI)")
+        self.setWindowTitle(t("dialogs.recipe_panel.title"))
         self.resize(960, 660)
 
         self._build_ui()
@@ -95,11 +96,11 @@ class RecipePanelDialog(QDialog):
 
         # Top bar: Recipe Name + Load Template button
         name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("Rezept-Name:", self))
+        name_row.addWidget(QLabel(t("dialogs.recipe_panel.recipe_name"), self))
         self.name_edit = QLineEdit(self._base_recipe.name, self)
         name_row.addWidget(self.name_edit, 1)
 
-        self.btn_load_template = QPushButton("Vorlage laden (.csvrecipe.json)...", self)
+        self.btn_load_template = QPushButton(t("dialogs.recipe_panel.load_template"), self)
         self.btn_load_template.clicked.connect(self._on_load_template)
         name_row.addWidget(self.btn_load_template)
         root.addLayout(name_row)
@@ -111,20 +112,20 @@ class RecipePanelDialog(QDialog):
         # Splitter: left = step checklist, right = CLI one-liner + AI-Prompt / JSON spec
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
 
-        left_group = QGroupBox("Aufgezeichnete Schritte", self)
+        left_group = QGroupBox(t("dialogs.recipe_panel.group_steps"), self)
         left_layout = QVBoxLayout(left_group)
         self.step_list = QListWidget(self)
         left_layout.addWidget(self.step_list, 1)
 
         step_btns = QHBoxLayout()
-        self.btn_remove_step = QPushButton("Ausgewählten Schritt entfernen", self)
+        self.btn_remove_step = QPushButton(t("dialogs.recipe_panel.remove_step"), self)
         self.btn_remove_step.clicked.connect(self._on_remove_selected_step)
         step_btns.addWidget(self.btn_remove_step)
         step_btns.addStretch(1)
         left_layout.addLayout(step_btns)
         splitter.addWidget(left_group)
 
-        right_group = QGroupBox("Headless-CLI && Rezept-Spezifikation (KI-Prompt / JSON)", self)
+        right_group = QGroupBox(t("dialogs.recipe_panel.group_cli"), self)
         right_layout = QVBoxLayout(right_group)
 
         cli_row = QHBoxLayout()
@@ -132,7 +133,7 @@ class RecipePanelDialog(QDialog):
         self.cli_edit.setReadOnly(True)
         mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self.cli_edit.setFont(mono)
-        self.btn_copy_cli = QPushButton("CLI-Befehl kopieren", self)
+        self.btn_copy_cli = QPushButton(t("dialogs.recipe_panel.copy_cli"), self)
         self.btn_copy_cli.clicked.connect(self._on_copy_cli)
         cli_row.addWidget(self.cli_edit, 1)
         cli_row.addWidget(self.btn_copy_cli)
@@ -144,7 +145,7 @@ class RecipePanelDialog(QDialog):
         right_layout.addWidget(self.spec_preview, 1)
 
         spec_btns = QHBoxLayout()
-        self.btn_copy_prompt = QPushButton("Als KI-Prompt / Spezifikation kopieren", self)
+        self.btn_copy_prompt = QPushButton(t("dialogs.recipe_panel.copy_prompt"), self)
         self.btn_copy_prompt.clicked.connect(self._on_copy_prompt)
         spec_btns.addStretch(1)
         spec_btns.addWidget(self.btn_copy_prompt)
@@ -161,13 +162,11 @@ class RecipePanelDialog(QDialog):
 
         # Bottom action buttons
         action_row = QHBoxLayout()
-        self.btn_save_template = QPushButton(
-            "Als 1-Klick-Vorlage speichern (.csvrecipe.json)...", self
-        )
+        self.btn_save_template = QPushButton(t("dialogs.recipe_panel.save_template"), self)
         self.btn_save_template.clicked.connect(self._on_save_template)
-        self.btn_run_on_csv = QPushButton("Auf CSV-Datei ausführen...", self)
+        self.btn_run_on_csv = QPushButton(t("dialogs.recipe_panel.run_on_csv"), self)
         self.btn_run_on_csv.clicked.connect(self._on_run_on_csv)
-        self.btn_close = QPushButton("Schließen", self)
+        self.btn_close = QPushButton(t("common.close"), self)
         self.btn_close.clicked.connect(self.accept)
 
         action_row.addWidget(self.btn_save_template)
@@ -187,18 +186,30 @@ class RecipePanelDialog(QDialog):
             imp = self._base_recipe.import_config
             exp = self._base_recipe.export_config
             imp_desc = (
-                f"{imp.get('encoding', 'utf-8')}, Trenner {imp.get('delimiter', ';')!r}"
+                t(
+                    "dialogs.recipe_panel.io_desc",
+                    encoding=imp.get("encoding", "utf-8"),
+                    delimiter=imp.get("delimiter", ";"),
+                )
                 if imp
-                else "Standard (UTF-8, ';')"
+                else t("dialogs.recipe_panel.io_default")
             )
             exp_desc = (
-                f"{exp.get('encoding', 'utf-8')}, Trenner {exp.get('delimiter', ';')!r}"
+                t(
+                    "dialogs.recipe_panel.io_desc",
+                    encoding=exp.get("encoding", "utf-8"),
+                    delimiter=exp.get("delimiter", ";"),
+                )
                 if exp
-                else "Standard (UTF-8, ';')"
+                else t("dialogs.recipe_panel.io_default")
             )
             self.io_summary_label.setText(
-                f"<b>Import:</b> {imp_desc}   |   <b>Export:</b> {exp_desc}   "
-                f"|   <b>Schritte:</b> {len(self._steps)}"
+                t(
+                    "dialogs.recipe_panel.io_summary",
+                    imp=imp_desc,
+                    exp=exp_desc,
+                    steps=len(self._steps),
+                )
             )
             for idx, step in enumerate(self._steps, start=1):
                 item = QListWidgetItem(f"{idx}. {step.label}", self.step_list)
@@ -232,7 +243,7 @@ class RecipePanelDialog(QDialog):
         """Build the current `Recipe` reflecting checked/removed steps and name."""
         return Recipe(
             version=self._base_recipe.version,
-            name=self.name_edit.text().strip() or "Unbenanntes Rezept",
+            name=self.name_edit.text().strip() or t("engine.recipe.untitled"),
             created_at=self._base_recipe.created_at,
             import_config=dict(self._base_recipe.import_config),
             steps=tuple(self._steps),
@@ -262,9 +273,9 @@ class RecipePanelDialog(QDialog):
         default_name = f"{self.build_recipe().name.replace(' ', '_')}.csvrecipe.json"
         filename, _ = QFileDialog.getSaveFileName(
             self,
-            "Als 1-Klick-Vorlage speichern",
+            t("dialogs.recipe_panel.save_dialog_title"),
             str(Path.home() / default_name),
-            "CSV-Rezept-Vorlagen (*.csvrecipe.json);;JSON-Dateien (*.json)",
+            t("common.file_filters.recipe_save"),
         )
         if not filename:
             return
@@ -274,24 +285,27 @@ class RecipePanelDialog(QDialog):
         self.build_recipe().save(path)
         QMessageBox.information(
             self,
-            "Vorlage gespeichert",
-            f"1-Klick-Vorlage gespeichert:\n{path}\n\n"
-            f'Headless-CLI:\ncsv-editor run "{path.name}" --input input.csv --output output.csv',
+            t("dialogs.recipe_panel.saved_title"),
+            t("dialogs.recipe_panel.saved_msg", path=path, name=path.name),
         )
 
     def _on_load_template(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
             self,
-            "Rezept-Vorlage laden",
+            t("dialogs.recipe_panel.load_dialog_title"),
             str(Path.home()),
-            "CSV-Rezept-Vorlagen (*.csvrecipe.json *.json);;Alle Dateien (*.*)",
+            t("common.file_filters.recipe_open"),
         )
         if not filename:
             return
         try:
             loaded = Recipe.load(Path(filename))
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Fehler beim Laden", f"Vorlage ungültig:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("dialogs.recipe_panel.load_error_title"),
+                t("dialogs.recipe_panel.load_error_msg", error=exc),
+            )
             return
         self._base_recipe = loaded
         self._steps = list(loaded.steps)
@@ -306,9 +320,9 @@ class RecipePanelDialog(QDialog):
     def _on_run_on_csv(self) -> None:
         in_name, _ = QFileDialog.getOpenFileName(
             self,
-            "Eingabe-CSV für Vorlage wählen",
+            t("dialogs.recipe_panel.pick_input_title"),
             str(Path.home()),
-            "CSV-Dateien (*.csv *.tsv *.txt);;Alle Dateien (*.*)",
+            t("common.file_filters.csv_open_star"),
         )
         if not in_name:
             return
@@ -316,9 +330,9 @@ class RecipePanelDialog(QDialog):
         default_out = in_path.with_name(f"{in_path.stem}_processed.csv")
         out_name, _ = QFileDialog.getSaveFileName(
             self,
-            "Zieldatei für Ausgabe-CSV wählen",
+            t("dialogs.recipe_panel.pick_output_title"),
             str(default_out),
-            "CSV-Dateien (*.csv);;Alle Dateien (*.*)",
+            t("common.file_filters.csv_save_simple"),
         )
         if not out_name:
             return

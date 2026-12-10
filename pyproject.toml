@@ -31,6 +31,12 @@ csv-editor = "csv_editor.main:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/csv_editor"]
 
+[tool.hatch.build]
+include = [
+    "src/csv_editor/**/*.py",
+    "src/csv_editor/locales/*.json",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

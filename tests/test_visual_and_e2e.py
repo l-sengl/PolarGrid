@@ -18,6 +18,7 @@ from csv_editor.engine.types import (
     FilterCondition,
     SortSpec,
 )
+from csv_editor.engine.user_config import UserConfig
 from csv_editor.ui.dialogs.autofilter import AutoFilterDialog
 from csv_editor.ui.dialogs.export_dialog import ExportDialog
 from csv_editor.ui.dialogs.find_replace import FindReplaceDialog
@@ -25,6 +26,7 @@ from csv_editor.ui.dialogs.import_wizard import ImportWizardDialog
 from csv_editor.ui.dialogs.mojibake_repair import MojibakeRepairDialog
 from csv_editor.ui.dialogs.python_calc import PythonCalcDialog
 from csv_editor.ui.dialogs.recipe_panel import RecipePanelDialog
+from csv_editor.ui.dialogs.settings_dialog import SettingsDialog
 from csv_editor.ui.dialogs.sort_dialog import SortDialog
 from csv_editor.ui.dialogs.text_to_cols import TextToColumnsDialog
 from csv_editor.ui.main_window import MainWindow
@@ -156,6 +158,7 @@ def test_dark_and_light_theme_contrast_and_laptop_fit(
                     PythonCalcDialog(eng, snap.columns, 1),
                     RecipePanelDialog(eng.get_active_recipe()),
                     ExportDialog(tmp_path / "out.csv", has_active_filters=True),
+                    SettingsDialog(UserConfig(), config_path=tmp_path / "cfg.json"),
                 ]
                 for dlg in dialogs:
                     qtbot.addWidget(dlg)

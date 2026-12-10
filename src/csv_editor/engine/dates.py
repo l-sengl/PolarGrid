@@ -32,6 +32,7 @@ from csv_editor.engine.types import (
     TableSnapshot,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 # ---------------------------------------------------------------------------
 # LibreOffice Calc Presets & Localized Month Names
@@ -52,6 +53,25 @@ DATE_FORMAT_PRESETS: tuple[tuple[str, str], ...] = (
     ("KW 52 / 1999 (KW / JJJJ)", "KW / JJJJ"),
 )
 
+
+def get_date_format_presets() -> tuple[tuple[str, str], ...]:
+    """Return localized LibreOffice Calc date format preset `(label, pattern)` pairs."""
+    return (
+        (t("engine.dates.presets.dmy_4"), "TT.MM.JJJJ"),
+        (t("engine.dates.presets.dmy_2"), "TT.MM.JJ"),
+        (t("engine.dates.presets.ymd"), "JJJJ-MM-TT"),
+        (t("engine.dates.presets.mdy_slash"), "MM/TT/JJJJ"),
+        (t("engine.dates.presets.dmy_slash"), "TT/MM/JJJJ"),
+        (t("engine.dates.presets.dmy_hm"), "TT.MM.JJJJ HH:MM"),
+        (t("engine.dates.presets.dmy_hms"), "TT.MM.JJJJ HH:MM:SS"),
+        (t("engine.dates.presets.ymd_hms"), "JJJJ-MM-TT HH:MM:SS"),
+        (t("engine.dates.presets.dmy_abbr"), "TT. MMM JJJJ"),
+        (t("engine.dates.presets.month_year"), "MMMM JJJJ"),
+        (t("engine.dates.presets.quarter_year"), "Q JJJJ"),
+        (t("engine.dates.presets.iso_week"), "KW / JJJJ"),
+    )
+
+
 SOURCE_MODE_OPTIONS: tuple[tuple[str, DateOrderMode], ...] = (
     ("Automatisch — Europa (TMJ bevorzugt)", "auto_dmy"),
     ("Tag-Monat-Jahr (TMJ / Deutsch)", "dmy"),
@@ -61,6 +81,20 @@ SOURCE_MODE_OPTIONS: tuple[tuple[str, DateOrderMode], ...] = (
     ("Unix-Zeitstempel (Sek. / Millisek.)", "unix_ts"),
     ("Benutzerdefiniertes Quellformat", "custom"),
 )
+
+
+def get_source_mode_options() -> tuple[tuple[str, DateOrderMode], ...]:
+    """Return localized `(label, DateOrderMode)` choices for date parsing."""
+    return (
+        (t("engine.dates.source_modes.auto_dmy"), "auto_dmy"),
+        (t("engine.dates.source_modes.dmy"), "dmy"),
+        (t("engine.dates.source_modes.mdy"), "mdy"),
+        (t("engine.dates.source_modes.ymd"), "ymd"),
+        (t("engine.dates.source_modes.excel_serial"), "excel_serial"),
+        (t("engine.dates.source_modes.unix_ts"), "unix_ts"),
+        (t("engine.dates.source_modes.custom"), "custom"),
+    )
+
 
 IMPORT_COLUMN_TYPE_OPTIONS: tuple[tuple[str, ImportColumnType], ...] = (
     ("Standard", "auto"),
@@ -72,6 +106,20 @@ IMPORT_COLUMN_TYPE_OPTIONS: tuple[tuple[str, ImportColumnType], ...] = (
     ("Datum (MTJ / US)", "date_mdy"),
     ("Datum (JMT)", "date_ymd"),
 )
+
+
+def get_import_column_type_options() -> tuple[tuple[str, ImportColumnType], ...]:
+    """Return localized `(label, ImportColumnType)` choices for the Import Wizard."""
+    return (
+        (t("engine.dates.import_col_types.auto"), "auto"),
+        (t("engine.dates.import_col_types.text"), "text"),
+        (t("engine.dates.import_col_types.number"), "number"),
+        (t("engine.dates.import_col_types.integer"), "integer"),
+        (t("engine.dates.import_col_types.float"), "float"),
+        (t("engine.dates.import_col_types.date_dmy"), "date_dmy"),
+        (t("engine.dates.import_col_types.date_mdy"), "date_mdy"),
+        (t("engine.dates.import_col_types.date_ymd"), "date_ymd"),
+    )
 
 _EN_TO_DE_MONTH_FULL: tuple[tuple[str, str], ...] = (
     ("January", "Januar"),
@@ -598,7 +646,7 @@ def apply_date_conversion_op(
     processed_cols = 0
     total_changed = 0
 
-    progress(0, "Konvertiere Datumsformate...")
+    progress(0, t("engine.dates.converting"))
 
     for col in snapshot.columns:
         if col.col_id not in target_set_ids:
@@ -732,7 +780,12 @@ def apply_date_conversion_op(
                     pct = min(99, int((done_units * 100) // total_units))
                     progress(
                         pct,
-                        f"Datumsformat umstellen ({col.name}: Batch {b_idx + 1}/{num_batches})...",
+                        t(
+                            "engine.dates.batch_progress",
+                            col=col.name,
+                            batch=b_idx + 1,
+                            total=num_batches,
+                        ),
                     )
 
         new_col = ColumnRef(
@@ -758,9 +811,9 @@ def apply_date_conversion_op(
         processed_cols += 1
 
     desc = (
-        f"Datumsformat umgestellt ({config.target_format}, {total_changed:,} Zellen)"
+        t("engine.dates.desc_single", fmt=config.target_format, changed=total_changed)
         if len(target_set_ids) == 1
-        else f"Datumsformat in {len(target_set_ids)} Spalten umgestellt ({config.target_format})"
+        else t("engine.dates.desc_multi", count=len(target_set_ids), fmt=config.target_format)
     )
     new_snap = TableSnapshot(
         description=desc,
@@ -776,3 +829,158 @@ def apply_date_conversion_op(
     )
     progress(100, desc)
     return new_snap, cur_overlay, total_changed
+
+# ---------------------------------------------------------------------------
+# Phase 23: Calc-style Auto-Fill date series (format-preserving)
+# ---------------------------------------------------------------------------
+
+_DATE_SERIES_RE = re.compile(
+    r"^(\d{1,4})([./-])(\d{1,2})\2(\d{1,4})"
+    r"(?:([ T])(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"
+)
+
+
+class _DateSeriesSpec:
+    """Detected textual layout of a date column cell (order, separator, time, padding)."""
+
+    __slots__ = ("order", "sep", "time_sep", "has_seconds", "pad")
+
+    def __init__(
+        self,
+        order: str,
+        sep: str,
+        time_sep: str | None,
+        has_seconds: bool,
+        pad: bool,
+    ) -> None:
+        self.order = order  # "ymd" | "dmy" | "mdy"
+        self.sep = sep
+        self.time_sep = time_sep  # None = date only, else " " or "T"
+        self.has_seconds = has_seconds
+        self.pad = pad
+
+    def format(self, dt: datetime) -> str:
+        day = f"{dt.day:02d}" if self.pad else str(dt.day)
+        mon = f"{dt.month:02d}" if self.pad else str(dt.month)
+        year = f"{dt.year:04d}"
+        if self.order == "ymd":
+            parts = (year, f"{dt.month:02d}", f"{dt.day:02d}")
+        elif self.order == "dmy":
+            parts = (day, mon, year)
+        else:
+            parts = (mon, day, year)
+        out = self.sep.join(parts)
+        if self.time_sep is not None:
+            out += f"{self.time_sep}{dt.hour:02d}:{dt.minute:02d}"
+            if self.has_seconds:
+                out += f":{dt.second:02d}"
+        return out
+
+
+def _parse_series_date(
+    text: str, order: str
+) -> tuple[datetime, str, str | None, bool, bool] | None:
+    m = _DATE_SERIES_RE.match(text)
+    if m is None:
+        return None
+    g1, sep, g2, g3, tsep, hh, mm, ss = m.groups()
+    try:
+        if order == "ymd":
+            if len(g1) != 4 or len(g3) > 2:
+                return None
+            y, mo, d = int(g1), int(g2), int(g3)
+            pad = True
+        else:
+            if len(g3) != 4 or len(g1) > 2:
+                return None
+            y = int(g3)
+            if order == "dmy":
+                d, mo = int(g1), int(g2)
+            else:
+                mo, d = int(g1), int(g2)
+            pad = len(g1) == 2 and len(g2) == 2
+        dt = datetime(
+            y, mo, d, int(hh) if hh else 0, int(mm) if mm else 0, int(ss) if ss else 0
+        )
+    except ValueError:
+        return None
+    return dt, sep, tsep if hh else None, ss is not None, pad
+
+
+def _add_months(dt: datetime, months: int) -> datetime:
+    import calendar
+
+    total = dt.year * 12 + (dt.month - 1) + months
+    year, month0 = divmod(total, 12)
+    if not (1 <= year <= 9999):
+        raise ValueError("year out of range")
+    day = min(dt.day, calendar.monthrange(year, month0 + 1)[1])
+    return dt.replace(year=year, month=month0 + 1, day=day)
+
+
+def build_date_series_fn(values: list[Any]) -> Any:
+    """Return `fn(k) -> str | None` continuing a date series, or None if not a date series.
+
+    `k` is the offset (in rows) relative to the first source value. A single date
+    advances by +1 day; two or more dates use a constant day/time delta or a constant
+    month step (month ends are clamped: 31.01. -> 28.02. -> 31.03.). Output keeps the
+    exact source format (separator, order, zero padding, optional time part).
+    """
+    if not values or not all(isinstance(v, str) and v.strip() for v in values):
+        return None
+    texts = [v.strip() for v in values]
+    first = _DATE_SERIES_RE.match(texts[0])
+    if first is None:
+        return None
+    g1, sep0, _g2, g3, _ts, _hh, _mm, _ss = first.groups()
+    if sep0 == "." or (sep0 == "-" and len(g1) != 4):
+        orders: tuple[str, ...] = ("dmy",)
+    elif len(g1) == 4:
+        orders = ("ymd",)
+    else:
+        orders = ("dmy", "mdy")
+
+    for order in orders:
+        parsed = [_parse_series_date(t, order) for t in texts]
+        if any(p is None for p in parsed):
+            continue
+        items = [p for p in parsed if p is not None]
+        sep, time_sep, has_sec = items[0][1], items[0][2], items[0][3]
+        if any(p[1] != sep or p[2] != time_sep or p[3] != has_sec for p in items):
+            continue
+        spec = _DateSeriesSpec(order, sep, time_sep, has_sec, all(p[4] for p in items))
+        dts = [p[0] for p in items]
+        base = dts[0]
+
+        month_step: int | None = None
+        delta = None
+        if len(dts) == 1:
+            from datetime import timedelta
+
+            delta = timedelta(days=1)
+        else:
+            idx = [d.year * 12 + d.month for d in dts]
+            mdiffs = {idx[i] - idx[i - 1] for i in range(1, len(idx))}
+            mstep = next(iter(mdiffs)) if len(mdiffs) == 1 else 0
+            if (
+                mstep != 0
+                and all(d.time() == base.time() for d in dts)
+                and all(_add_months(base, i * mstep) == dts[i] for i in range(1, len(dts)))
+            ):
+                month_step = mstep
+            else:
+                deltas = {dts[i] - dts[i - 1] for i in range(1, len(dts))}
+                if len(deltas) != 1:
+                    return None
+                delta = next(iter(deltas))
+
+        def _fn(k: int, _b=base, _ms=month_step, _d=delta, _s=spec) -> str | None:
+            try:
+                if _ms is not None:
+                    return _s.format(_add_months(_b, k * _ms))
+                return _s.format(_b + _d * k)
+            except (OverflowError, ValueError):
+                return None
+
+        return _fn
+    return None

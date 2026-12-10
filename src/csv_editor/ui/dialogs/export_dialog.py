@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.types import ConcreteLineTerminator, CsvExportConfig
+from csv_editor.engine.user_config import UserConfig, load_user_config, save_user_config
+from csv_editor.i18n import t
 
 _EXPORT_ENCODINGS: tuple[str, ...] = (
     "utf-8",
@@ -29,29 +33,37 @@ _EXPORT_ENCODINGS: tuple[str, ...] = (
     "utf-16",
 )
 
-_DELIMITER_PRESETS: tuple[tuple[str, str], ...] = (
-    ("Semikolon (;)", ";"),
-    ("Komma (,)", ","),
-    ("Tabulator (\\t)", "\t"),
-    ("Pipe (|)", "|"),
-    ("Andere:", "__custom__"),
-)
 
-_QUOTE_OPTIONS: tuple[tuple[str, str], ...] = (
-    ('Doppelte Anführungszeichen (")', '"'),
-    ("Einfache Anführungszeichen (')", "'"),
-    ("Keins", ""),
-)
+def _get_delimiter_presets() -> tuple[tuple[str, str], ...]:
+    return (
+        (t("common.delimiters.semicolon"), ";"),
+        (t("common.delimiters.comma"), ","),
+        (t("common.delimiters.tab"), "\t"),
+        (t("common.delimiters.pipe"), "|"),
+        (t("common.delimiters.other"), "__custom__"),
+    )
 
-_EOL_OPTIONS: tuple[tuple[str, ConcreteLineTerminator], ...] = (
-    ("CRLF (\\r\\n) — Windows / Excel", "\r\n"),
-    ("LF (\\n) — Linux / macOS", "\n"),
-    ("CR (\\r) — Classic Mac", "\r"),
-)
+
+def _get_quote_options() -> tuple[tuple[str, str], ...]:
+    return (
+        (t("common.quotes.double"), '"'),
+        (t("common.quotes.single"), "'"),
+        (t("common.quotes.none"), ""),
+    )
+
+
+def _get_eol_options() -> tuple[tuple[str, ConcreteLineTerminator], ...]:
+    return (
+        (t("common.eol.crlf_desc"), "\r\n"),
+        (t("common.eol.lf_desc"), "\n"),
+        (t("common.eol.cr_desc"), "\r"),
+    )
 
 
 class ExportDialog(QDialog):
     """Dialog for configuring streaming CSV export parameters."""
+
+    defaults_saved = Signal(object)
 
     def __init__(
         self,
@@ -59,9 +71,15 @@ class ExportDialog(QDialog):
         has_active_filters: bool = False,
         parent: QWidget | None = None,
         initial_config: CsvExportConfig | None = None,
+        user_config: UserConfig | None = None,
+        config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Als CSV exportieren")
+        self._config_path = config_path
+        self._user_config = (
+            user_config if user_config is not None else load_user_config(config_path)
+        )
+        self.setWindowTitle(t("dialogs.export.title"))
         self.setMinimumWidth(520)
 
         root = QVBoxLayout(self)
@@ -72,22 +90,22 @@ class ExportDialog(QDialog):
         self.path_edit = QLineEdit(self)
         if default_path is not None:
             self.path_edit.setText(str(default_path))
-        self.browse_button = QPushButton("Durchsuchen...", self)
+        self.browse_button = QPushButton(t("common.browse"), self)
         self.browse_button.clicked.connect(self._browse_target)
         path_row.addWidget(self.path_edit, 1)
         path_row.addWidget(self.browse_button)
-        form.addRow("Zieldatei:", path_row)
+        form.addRow(t("dialogs.export.target_file"), path_row)
 
         # Encoding
         self.encoding_combo = QComboBox(self)
         self.encoding_combo.setEditable(True)
         self.encoding_combo.addItems(_EXPORT_ENCODINGS)
-        form.addRow("Zeichensatz (Encoding):", self.encoding_combo)
+        form.addRow(t("dialogs.export.encoding"), self.encoding_combo)
 
         # Delimiter
         delim_row = QHBoxLayout()
         self.delimiter_combo = QComboBox(self)
-        for label, value in _DELIMITER_PRESETS:
+        for label, value in _get_delimiter_presets():
             self.delimiter_combo.addItem(label, value)
         self.custom_delimiter_edit = QLineEdit(self)
         self.custom_delimiter_edit.setMaxLength(1)
@@ -96,32 +114,41 @@ class ExportDialog(QDialog):
         self.delimiter_combo.currentIndexChanged.connect(self._on_delim_changed)
         delim_row.addWidget(self.delimiter_combo, 1)
         delim_row.addWidget(self.custom_delimiter_edit)
-        form.addRow("Trennzeichen:", delim_row)
+        form.addRow(t("dialogs.export.delimiter"), delim_row)
 
         # Quote char
         self.quote_combo = QComboBox(self)
-        for label, value in _QUOTE_OPTIONS:
+        for label, value in _get_quote_options():
             self.quote_combo.addItem(label, value)
-        form.addRow("Texttrenner (Quote):", self.quote_combo)
+        form.addRow(t("dialogs.export.quote"), self.quote_combo)
 
         # Line terminator
         self.eol_combo = QComboBox(self)
-        for label, value in _EOL_OPTIONS:
+        for label, value in _get_eol_options():
             self.eol_combo.addItem(label, value)
-        form.addRow("Zeilenende:", self.eol_combo)
+        form.addRow(t("dialogs.export.eol"), self.eol_combo)
 
         # Header & visible-only checkboxes
-        self.include_header_check = QCheckBox("Spaltenköpfe einschließen", self)
+        self.include_header_check = QCheckBox(t("dialogs.export.include_header"), self)
         self.include_header_check.setChecked(True)
         form.addRow("", self.include_header_check)
 
         self.only_visible_check = QCheckBox(
-            "Nur sichtbare (gefilterte) Zeilen exportieren", self
+            t("dialogs.export.only_visible"), self
         )
         self.only_visible_check.setChecked(False)
         form.addRow("", self.only_visible_check)
 
         root.addLayout(form)
+
+        bottom_row = QHBoxLayout()
+        self.save_default_button = QPushButton(t("common.save_as_default"), self)
+        self.save_default_button.setToolTip(t("dialogs.export.save_default_tooltip"))
+        self.save_default_button.clicked.connect(self.save_as_default)
+        self.save_default_status_label = QLabel("", self)
+        bottom_row.addWidget(self.save_default_button)
+        bottom_row.addWidget(self.save_default_status_label)
+        bottom_row.addStretch(1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -129,16 +156,22 @@ class ExportDialog(QDialog):
         )
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Exportieren")
+            ok_btn.setText(t("dialogs.export.export_btn"))
         cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_btn is not None:
-            cancel_btn.setText("Abbrechen")
+            cancel_btn.setText(t("common.cancel"))
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
-        root.addWidget(buttons)
+        bottom_row.addWidget(buttons)
+        root.addLayout(bottom_row)
 
         if initial_config is not None:
             self._apply_initial_config(initial_config)
+        else:
+            fallback_path = (
+                default_path if default_path is not None else Path(t("common.untitled_csv"))
+            )
+            self._apply_initial_config(self._user_config.to_export_config(fallback_path))
 
     def _apply_initial_config(self, cfg: CsvExportConfig) -> None:
         enc_idx = self.encoding_combo.findText(cfg.encoding)
@@ -179,16 +212,20 @@ class ExportDialog(QDialog):
         start_dir = self.path_edit.text().strip() or str(Path.home())
         filename, _ = QFileDialog.getSaveFileName(
             self,
-            "CSV-Datei speichern unter",
+            t("dialogs.export.browse_title"),
             start_dir,
-            "CSV-Dateien (*.csv);;Textdateien (*.txt);;Alle Dateien (*)",
+            t("common.file_filters.csv_save"),
         )
         if filename:
             self.path_edit.setText(filename)
 
     def _validate_and_accept(self) -> None:
         if not self.path_edit.text().strip():
-            QMessageBox.warning(self, "Zieldatei fehlt", "Bitte wählen Sie eine Zieldatei aus.")
+            QMessageBox.warning(
+                self,
+                t("dialogs.export.missing_target_title"),
+                t("dialogs.export.missing_target_msg"),
+            )
             return
         if (
             self.delimiter_combo.currentData() == "__custom__"
@@ -196,11 +233,44 @@ class ExportDialog(QDialog):
         ):
             QMessageBox.warning(
                 self,
-                "Ungültiges Trennzeichen",
-                "Bitte geben Sie genau ein Zeichen als benutzerdefiniertes Trennzeichen ein.",
+                t("common.invalid_delimiter_title"),
+                t("common.invalid_delimiter_msg"),
             )
             return
         self.accept()
+
+    def save_as_default(self) -> UserConfig:
+        """Persist current export format settings as defaults in `UserConfig`."""
+        if (
+            self.delimiter_combo.currentData() == "__custom__"
+            and len(self.custom_delimiter_edit.text()) != 1
+        ):
+            QMessageBox.warning(
+                self,
+                t("common.invalid_delimiter_title"),
+                t("common.invalid_delimiter_msg"),
+            )
+            return self._user_config
+
+        delim_data = self.delimiter_combo.currentData()
+        delimiter = (
+            self.custom_delimiter_edit.text() if delim_data == "__custom__" else str(delim_data)
+        ) or ";"
+        encoding = self.encoding_combo.currentText().strip() or "utf-8"
+        quote_char = str(self.quote_combo.currentData())
+        line_terminator: ConcreteLineTerminator = self.eol_combo.currentData()
+
+        cfg = load_user_config(self._config_path)
+        cfg.export_delimiter = delimiter
+        cfg.export_encoding = encoding
+        cfg.export_quote_char = quote_char
+        cfg.export_line_terminator = line_terminator
+        cfg.export_include_header = self.include_header_check.isChecked()
+        save_user_config(cfg, path=self._config_path)
+        self._user_config = cfg
+        self.save_default_status_label.setText(t("dialogs.export.save_default_done"))
+        self.defaults_saved.emit(cfg)
+        return cfg
 
     def only_visible(self) -> bool:
         return self.only_visible_check.isChecked()

@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.types import CancelToken, TableSnapshot, noop_progress
+from csv_editor.i18n import t
 from csv_editor.ui.table_model import VirtualCsvTableModel
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
@@ -272,9 +273,16 @@ class _FilterableHeaderView(QHeaderView):
             isinstance(model, VirtualCsvTableModel)
             and model.is_column_filtered(logical_index)
         )
+        is_regex_filtered = (
+            isinstance(model, VirtualCsvTableModel)
+            and model.is_column_regex_filtered(logical_index)
+        )
         btn_rect = self._filter_button_rect(rect)
         painter.save()
-        if is_filtered:
+        if is_regex_filtered:
+            painter.fillRect(btn_rect, QColor("#6A1B9A"))
+            painter.setPen(QColor("#FFFFFF"))
+        elif is_filtered:
             painter.fillRect(btn_rect, QColor("#1976D2"))
             painter.setPen(QColor("#FFFFFF"))
         else:
@@ -453,7 +461,9 @@ class _FrozenOverlayTableView(QTableView):
             pos = event.position().toPoint()
             handle = self._parent_table.frozen_fill_handle_rect().adjusted(-3, -3, 3, 3)
             if handle.isValid() and handle.contains(pos):
-                self._parent_table.auto_fill_down_from_selection()
+                self._parent_table.auto_fill_down_from_selection(
+                    copy_only=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                )
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
@@ -546,8 +556,8 @@ class SpreadsheetTableView(QTableView):
 
         vheader = view.verticalHeader()
         vheader.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        vheader.setDefaultSectionSize(ROW_HEIGHT_PX)
         vheader.setMinimumSectionSize(ROW_HEIGHT_PX)
+        vheader.setDefaultSectionSize(ROW_HEIGHT_PX)
 
         hheader = view.horizontalHeader()
         hheader.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -842,6 +852,7 @@ class SpreadsheetTableView(QTableView):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._fill_dragging and event.button() == Qt.MouseButton.LeftButton:
+            is_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             bounds = self._fill_source_bounds
             target_row = self._fill_target_row
             self._fill_dragging = False
@@ -856,6 +867,7 @@ class SpreadsheetTableView(QTableView):
                         target_rows=slice(s_top, target_row + 1),
                         left_col=s_left,
                         right_col=s_right,
+                        copy_only=is_ctrl,
                     )
             event.accept()
             return
@@ -866,12 +878,14 @@ class SpreadsheetTableView(QTableView):
             pos = event.position().toPoint()
             handle = self.fill_handle_rect().adjusted(-3, -3, 3, 3)
             if handle.isValid() and handle.contains(pos):
-                self.auto_fill_down_from_selection()
+                self.auto_fill_down_from_selection(
+                    copy_only=bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                )
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
 
-    def auto_fill_down_from_selection(self) -> bool:
+    def auto_fill_down_from_selection(self, copy_only: bool = False) -> bool:
         """Double-click fill handle: fill down to end of adjacent column or visible_rows."""
         engine = self._get_engine()
         model = self._get_virtual_model()
@@ -920,6 +934,7 @@ class SpreadsheetTableView(QTableView):
             target_rows=slice(s_top, target_end + 1),
             left_col=s_left,
             right_col=s_right,
+            copy_only=copy_only,
         )
         return True
 
@@ -929,6 +944,7 @@ class SpreadsheetTableView(QTableView):
         target_rows: slice,
         left_col: int,
         right_col: int,
+        copy_only: bool = False,
     ) -> None:
         engine = self._get_engine()
         model = self._get_virtual_model()
@@ -944,11 +960,16 @@ class SpreadsheetTableView(QTableView):
             return
         est_cells = (target_rows.stop - target_rows.start) * len(col_ids)
         self._execute_engine_op(
-            title="Auto-Fill",
-            message=f"Fülle {est_cells:,} Zellen aus...",
+            title=t("table.autofill_title"),
+            message=t("table.autofill_msg", count=est_cells),
             estimated_cells=est_cells,
             fn=lambda cancel, progress: engine.auto_fill(
-                source_rows, target_rows, col_ids, cancel=cancel, progress=progress
+                source_rows,
+                target_rows,
+                col_ids,
+                cancel=cancel,
+                progress=progress,
+                copy_only=copy_only,
             ),
         )
 
@@ -1361,7 +1382,7 @@ class SpreadsheetTableView(QTableView):
                         return pos + offset, start_col
                 pos += take
                 pct = min(99, int(((pos - start_row) * 100) // total_span))
-                progress(pct, f"Springe zum Blockende ({pct} %)...")
+                progress(pct, t("table.jump_end_progress", pct=pct))
             return n_rows - 1, start_col
 
         pair = engine.fetch_page(start_row - 1, 2, [col_id])[col_id]
@@ -1382,7 +1403,7 @@ class SpreadsheetTableView(QTableView):
                     return chunk_start + idx, start_col
             pos = chunk_start
             pct = min(99, int(((start_row - pos) * 100) // total_span))
-            progress(pct, f"Springe zum Blockanfang ({pct} %)...")
+            progress(pct, t("table.jump_start_progress", pct=pct))
         return 0, start_col
 
     def _navigate_to_cell(
@@ -1553,8 +1574,8 @@ class SpreadsheetTableView(QTableView):
                             self._navigate_to_cell(tgt_r, tgt_c, extend_selection=has_shift)
                         else:
                             self._task_runner(
-                                "Springe zum Blockende",
-                                "Suche nächste Datengrenze...",
+                                t("table.jump_end_title"),
+                                t("table.jump_end_init"),
                                 lambda cancel, prog: self._calc_ctrl_arrow_target(
                                     cur_row, cur_col, dr, dc, cancel=cancel, progress=prog
                                 ),
@@ -1655,6 +1676,33 @@ class SpreadsheetTableView(QTableView):
         col_ids = [snap.columns[c].col_id for c in sorted(col_indices)]
         return _merge_row_slices(row_spans), col_ids
 
+    def get_selection_blocks(self) -> list[tuple[slice, list[str]]]:
+        """Return `(row_slice, col_ids)` per selected block, clipped to real data cells.
+
+        Phantom rows/columns (beyond `data_row_count` / `data_col_count`) and hidden
+        columns are excluded; disjoint Ctrl-selections stay separate blocks.
+        """
+        model = self._get_virtual_model()
+        if model is None or model.snapshot is None:
+            return []
+        snap = model.snapshot
+        data_rows = min(self._data_row_count(), snap.visible_rows)
+        data_cols = min(self._data_col_count(), len(snap.columns))
+        blocks: list[tuple[slice, list[str]]] = []
+        for r in self._selected_ranges():
+            top = max(0, r.top())
+            bottom = min(data_rows - 1, r.bottom())
+            if top > bottom:
+                continue
+            cids = [
+                snap.columns[c].col_id
+                for c in range(max(0, r.left()), min(data_cols - 1, r.right()) + 1)
+                if not self.isColumnHidden(c)
+            ]
+            if cids:
+                blocks.append((slice(top, bottom + 1), cids))
+        return blocks
+
     def _apply_snapshot_to_model(self, snapshot: TableSnapshot) -> None:
         model = self._get_virtual_model()
         if model is not None:
@@ -1716,8 +1764,8 @@ class SpreadsheetTableView(QTableView):
                 row_slice = slice(top, bottom + 1)
                 est_cells = (bottom - top + 1) * len(col_ids)
                 self._execute_engine_op(
-                    title="Auswahl füllen",
-                    message=f"Fülle {est_cells:,} Zellen...",
+                    title=t("table.fill_selection_title"),
+                    message=t("table.fill_selection_msg", count=est_cells),
                     estimated_cells=est_cells,
                     fn=lambda cancel, progress: engine.fill_selection(
                         row_slice, col_ids, value, cancel=cancel, progress=progress
@@ -1738,8 +1786,8 @@ class SpreadsheetTableView(QTableView):
             row_slice = slice(max(0, r.top()), min(model.rowCount(), r.bottom() + 1))
             est_cells = (row_slice.stop - row_slice.start) * len(col_indices)
             self._execute_engine_op(
-                title="Auswahl füllen",
-                message=f"Fülle {est_cells:,} Zellen...",
+                title=t("table.fill_selection_title"),
+                message=t("table.fill_selection_msg", count=est_cells),
                 estimated_cells=est_cells,
                 fn=lambda cancel, progress: engine.materialize_and_fill_selection(
                     row_slice, col_indices, value, cancel=cancel, progress=progress
@@ -1759,7 +1807,7 @@ class SpreadsheetTableView(QTableView):
                         edits.append((row, cid, value))
             if not edits:
                 return
-            new_snap = engine.set_cells(edits, description="Auswahl füllen")
+            new_snap = engine.set_cells(edits, description=t("table.fill_selection_title"))
             self._apply_snapshot_to_model(new_snap)
             return
 
@@ -1774,7 +1822,9 @@ class SpreadsheetTableView(QTableView):
                     mat_edits.append((row, c, value))
         if not mat_edits:
             return
-        new_snap = engine.materialize_and_set_cells(mat_edits, description="Auswahl füllen")
+        new_snap = engine.materialize_and_set_cells(
+            mat_edits, description=t("table.fill_selection_title")
+        )
         self._apply_snapshot_to_model(new_snap)
 
     # ------------------------------------------------------------------
@@ -1815,8 +1865,8 @@ class SpreadsheetTableView(QTableView):
         if row_count > COPY_ROW_WARNING_THRESHOLD:
             reply = QMessageBox.question(
                 self,
-                "Viele Zeilen kopieren",
-                f"Wirklich {row_count:,} Zeilen in die Zwischenablage kopieren?",
+                t("table.copy_many_title"),
+                t("table.copy_many_msg", count=row_count),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1885,8 +1935,8 @@ class SpreadsheetTableView(QTableView):
 
         est_cells = tsv_text.count("\t") + tsv_text.count("\n") + 1
         self._execute_engine_op(
-            title="Einfügen (TSV)",
-            message="Füge Daten aus der Zwischenablage ein...",
+            title=t("table.paste_tsv_title"),
+            message=t("table.paste_tsv_msg"),
             estimated_cells=est_cells,
             fn=lambda cancel, progress: engine.paste_tsv_block(
                 start_row, start_col, tsv_text, cancel=cancel, progress=progress
@@ -1898,18 +1948,23 @@ class SpreadsheetTableView(QTableView):
     # Column, Cell & Row Context Menus + Structural Actions
     # ------------------------------------------------------------------
 
-    _COL_DIR_LABELS: dict[str, str] = {
-        "right": "Nach rechts",
-        "left": "Nach links",
-        "end": "Ans Ende",
-        "start": "An den Anfang",
-    }
-    _CELL_SHIFT_LABELS: dict[str, tuple[str, str]] = {
-        "up": ("Nach oben", "Zellen nach oben verschieben"),
-        "down": ("Nach unten", "Zellen nach unten verschieben"),
-        "left": ("Nach links", "Zellen nach links verschieben"),
-        "right": ("Nach rechts", "Zellen nach rechts verschieben"),
-    }
+    @staticmethod
+    def _col_dir_labels() -> dict[str, str]:
+        return {
+            "right": t("table.dir_right"),
+            "left": t("table.dir_left"),
+            "end": t("table.dir_end"),
+            "start": t("table.dir_start"),
+        }
+
+    @staticmethod
+    def _cell_shift_labels() -> dict[str, tuple[str, str]]:
+        return {
+            "up": (t("table.shift_up_short"), t("table.shift_up_full")),
+            "down": (t("table.shift_down_short"), t("table.shift_down_full")),
+            "left": (t("table.shift_left_short"), t("table.shift_left_full")),
+            "right": (t("table.shift_right_short"), t("table.shift_right_full")),
+        }
 
     def _add_duplicate_and_move_submenus(
         self,
@@ -1918,24 +1973,25 @@ class SpreadsheetTableView(QTableView):
         action_callbacks: dict[QAction, Callable[[], None]],
     ) -> None:
         """Attach two-level Duplicate & Move submenus whose parent runs the last-used option."""
-        dup_last_label = self._COL_DIR_LABELS.get(self._last_duplicate_dir, "Nach rechts")
-        dup_sub = menu.addMenu(f"Spalte duplizieren ({dup_last_label})")
+        dir_labels = self._col_dir_labels()
+        dup_last_label = dir_labels.get(self._last_duplicate_dir, dir_labels["right"])
+        dup_sub = menu.addMenu(t("table.menu_duplicate_col", dir=dup_last_label))
         menu.register_submenu_default(
             dup_sub.menuAction(),
             lambda c=col_idx: self.duplicate_column_at(c, self._last_duplicate_dir),
         )
         for direction in ("right", "left", "end", "start"):
-            act = dup_sub.addAction(self._COL_DIR_LABELS[direction])
+            act = dup_sub.addAction(dir_labels[direction])
             action_callbacks[act] = lambda c=col_idx, d=direction: self.duplicate_column_at(c, d)
 
-        move_last_label = self._COL_DIR_LABELS.get(self._last_move_dir, "Nach rechts")
-        move_sub = menu.addMenu(f"Spalte verschieben ({move_last_label})")
+        move_last_label = dir_labels.get(self._last_move_dir, dir_labels["right"])
+        move_sub = menu.addMenu(t("table.menu_move_col", dir=move_last_label))
         menu.register_submenu_default(
             move_sub.menuAction(),
             lambda c=col_idx: self.move_column_at(c, self._last_move_dir),
         )
         for direction in ("right", "left", "end", "start"):
-            act = move_sub.addAction(self._COL_DIR_LABELS[direction])
+            act = move_sub.addAction(dir_labels[direction])
             action_callbacks[act] = lambda c=col_idx, d=direction: self.move_column_at(c, d)
 
     def _add_delete_cell_submenu(
@@ -1946,10 +2002,9 @@ class SpreadsheetTableView(QTableView):
         fallback_col: int | None = None,
     ) -> None:
         """Attach two-level 'Zelle löschen' submenu with 4 shift directions."""
-        short_label = self._CELL_SHIFT_LABELS.get(
-            self._last_delete_cell_dir, ("Nach oben", "Zellen nach oben verschieben")
-        )[0]
-        del_cell_sub = menu.addMenu(f"Zelle löschen ({short_label})")
+        shift_labels = self._cell_shift_labels()
+        short_label = shift_labels.get(self._last_delete_cell_dir, shift_labels["up"])[0]
+        del_cell_sub = menu.addMenu(t("table.menu_delete_cell", dir=short_label))
         menu.register_submenu_default(
             del_cell_sub.menuAction(),
             lambda fr=fallback_row, fc=fallback_col: self.delete_cells_shift_selection(
@@ -1957,7 +2012,7 @@ class SpreadsheetTableView(QTableView):
             ),
         )
         for direction in ("up", "down", "left", "right"):
-            _, full_label = self._CELL_SHIFT_LABELS[direction]
+            _, full_label = shift_labels[direction]
             act = del_cell_sub.addAction(full_label)
             action_callbacks[act] = (
                 lambda d=direction, fr=fallback_row, fc=fallback_col: (
@@ -1973,22 +2028,22 @@ class SpreadsheetTableView(QTableView):
         callbacks: dict[QAction, Callable[[], None]] = {}
         is_phantom = self._is_phantom_col(col_idx)
 
-        act_filter = menu.addAction("Spalte filtern...")
+        act_filter = menu.addAction(t("table.menu_filter_col"))
         act_filter.setEnabled(not is_phantom)
         callbacks[act_filter] = lambda: self.filter_requested.emit(col_idx)
-        act_sort_asc = menu.addAction("Aufsteigend sortieren (A→Z)")
+        act_sort_asc = menu.addAction(t("table.menu_sort_asc"))
         act_sort_asc.setEnabled(not is_phantom)
         callbacks[act_sort_asc] = lambda: self.sort_direction_requested.emit(col_idx, False)
-        act_sort_desc = menu.addAction("Absteigend sortieren (Z→A)")
+        act_sort_desc = menu.addAction(t("table.menu_sort_desc"))
         act_sort_desc.setEnabled(not is_phantom)
         callbacks[act_sort_desc] = lambda: self.sort_direction_requested.emit(col_idx, True)
-        act_mojibake = menu.addAction("Encoding / Mojibake reparieren...")
+        act_mojibake = menu.addAction(t("table.menu_mojibake"))
         act_mojibake.setEnabled(not is_phantom)
         callbacks[act_mojibake] = lambda: self.mojibake_requested.emit(col_idx)
-        act_col_type = menu.addAction("Spaltentyp ändern (Text / Zahl)...")
+        act_col_type = menu.addAction(t("table.menu_col_type"))
         act_col_type.setEnabled(not is_phantom)
         callbacks[act_col_type] = lambda: self.column_type_requested.emit(col_idx)
-        act_date_fmt = menu.addAction("Datumsformat umstellen... (Strg+1)")
+        act_date_fmt = menu.addAction(t("table.menu_date_fmt"))
         act_date_fmt.setEnabled(not is_phantom)
         callbacks[act_date_fmt] = lambda: self.date_format_requested.emit(col_idx)
         menu.addSeparator()
@@ -1997,42 +2052,42 @@ class SpreadsheetTableView(QTableView):
             self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
             menu.addSeparator()
 
-        act_rename = menu.addAction("Spalte umbenennen...")
+        act_rename = menu.addAction(t("table.menu_rename_col"))
         act_rename.setEnabled(not is_phantom)
         callbacks[act_rename] = lambda: self.rename_column_interactive(col_idx)
-        act_insert_left = menu.addAction("Spalte links einfügen...")
+        act_insert_left = menu.addAction(t("table.menu_insert_col_left"))
         act_insert_left.setEnabled(not is_phantom)
         callbacks[act_insert_left] = lambda: self.insert_column_interactive(col_idx)
-        act_insert_right = menu.addAction("Spalte rechts einfügen...")
+        act_insert_right = menu.addAction(t("table.menu_insert_col_right"))
         act_insert_right.setEnabled(not is_phantom)
         callbacks[act_insert_right] = lambda: self.insert_column_interactive(col_idx + 1)
         menu.addSeparator()
 
-        act_clear = menu.addAction("Inhalt löschen")
+        act_clear = menu.addAction(t("table.menu_clear_contents"))
         act_clear.setEnabled(not is_phantom)
         callbacks[act_clear] = self.clear_selection
         if not is_phantom:
             self._add_delete_cell_submenu(menu, callbacks, fallback_col=col_idx)
-        act_del_row = menu.addAction("Zeile löschen")
+        act_del_row = menu.addAction(t("table.menu_delete_row"))
         act_del_row.setEnabled(not is_phantom)
         callbacks[act_del_row] = self.delete_selected_rows
-        act_delete = menu.addAction("Spalte löschen")
+        act_delete = menu.addAction(t("table.menu_delete_col"))
         act_delete.setEnabled(not is_phantom)
         callbacks[act_delete] = lambda: self.delete_column_at(col_idx)
         menu.addSeparator()
 
-        act_hide = menu.addAction("Spalte ausblenden")
+        act_hide = menu.addAction(t("table.menu_hide_col"))
         act_hide.setEnabled(not is_phantom)
         callbacks[act_hide] = lambda: self.hide_column(col_idx)
-        act_show_all = menu.addAction("Alle Spalten einblenden")
+        act_show_all = menu.addAction(t("table.menu_show_all_cols"))
         act_show_all.setEnabled(bool(self._hidden_columns))
         callbacks[act_show_all] = self.show_all_columns
         menu.addSeparator()
 
-        act_freeze = menu.addAction("Spalten bis hierher fixieren")
+        act_freeze = menu.addAction(t("table.menu_freeze_cols"))
         act_freeze.setEnabled(not is_phantom)
         callbacks[act_freeze] = lambda: self.freeze_columns(col_idx + 1)
-        act_unfreeze = menu.addAction("Fixierung aufheben")
+        act_unfreeze = menu.addAction(t("table.menu_unfreeze_cols"))
         act_unfreeze.setEnabled(self._frozen_column_count > 0)
         callbacks[act_unfreeze] = self.unfreeze_columns
 
@@ -2048,13 +2103,13 @@ class SpreadsheetTableView(QTableView):
         is_phantom_row = self._is_phantom_row(row_idx)
         is_phantom_cell = is_phantom_col or is_phantom_row
 
-        act_copy = menu.addAction("Kopieren\tStrg+C")
+        act_copy = menu.addAction(t("table.menu_copy_shortcut"))
         act_copy.setEnabled(not is_phantom_cell)
         callbacks[act_copy] = self.copy_selection
-        act_cut = menu.addAction("Ausschneiden\tStrg+X")
+        act_cut = menu.addAction(t("table.menu_cut_shortcut"))
         act_cut.setEnabled(not is_phantom_cell)
         callbacks[act_cut] = self.cut_selection
-        act_paste = menu.addAction("Einfügen\tStrg+V")
+        act_paste = menu.addAction(t("table.menu_paste_shortcut"))
         callbacks[act_paste] = self.paste_from_clipboard
         menu.addSeparator()
 
@@ -2062,17 +2117,17 @@ class SpreadsheetTableView(QTableView):
             self._add_duplicate_and_move_submenus(menu, col_idx, callbacks)
             menu.addSeparator()
 
-        act_clear = menu.addAction("Inhalt löschen\tEntf")
+        act_clear = menu.addAction(t("table.menu_clear_contents_shortcut"))
         act_clear.setEnabled(not is_phantom_cell)
         callbacks[act_clear] = self.clear_selection
         if not is_phantom_cell:
             self._add_delete_cell_submenu(
                 menu, callbacks, fallback_row=row_idx, fallback_col=col_idx
             )
-        act_del_row = menu.addAction("Zeile löschen")
+        act_del_row = menu.addAction(t("table.menu_delete_row"))
         act_del_row.setEnabled(not is_phantom_row)
         callbacks[act_del_row] = lambda: self.delete_selected_rows(fallback_row=row_idx)
-        act_del_col = menu.addAction("Spalte löschen")
+        act_del_col = menu.addAction(t("table.menu_delete_col"))
         act_del_col.setEnabled(not is_phantom_col)
         callbacks[act_del_col] = lambda: self.delete_column_at(col_idx)
 
@@ -2156,7 +2211,9 @@ class SpreadsheetTableView(QTableView):
         snap = model.snapshot
         if not (0 <= col_idx < len(snap.columns)):
             return
-        resolved_dir = direction if direction in self._COL_DIR_LABELS else self._last_duplicate_dir
+        resolved_dir = (
+            direction if direction in self._col_dir_labels() else self._last_duplicate_dir
+        )
         self._last_duplicate_dir = resolved_dir
 
         col_id = snap.columns[col_idx].col_id
@@ -2184,7 +2241,7 @@ class SpreadsheetTableView(QTableView):
         n_cols = len(snap.columns)
         if not (0 <= col_idx < n_cols):
             return
-        resolved_dir = direction if direction in self._COL_DIR_LABELS else self._last_move_dir
+        resolved_dir = direction if direction in self._col_dir_labels() else self._last_move_dir
         self._last_move_dir = resolved_dir
 
         col_ids = [c.col_id for c in snap.columns]
@@ -2217,8 +2274,9 @@ class SpreadsheetTableView(QTableView):
         if snap.visible_rows <= 0 or not snap.columns:
             return
 
+        shift_labels = self._cell_shift_labels()
         resolved_dir = (
-            direction if direction in self._CELL_SHIFT_LABELS else self._last_delete_cell_dir
+            direction if direction in shift_labels else self._last_delete_cell_dir
         )
         self._last_delete_cell_dir = resolved_dir
 
@@ -2257,9 +2315,9 @@ class SpreadsheetTableView(QTableView):
         else:
             est_cells = (bottom - top + 1) * (right + 1)
 
-        dir_label = self._CELL_SHIFT_LABELS[resolved_dir][1]
+        dir_label = shift_labels[resolved_dir][1]
         self._execute_engine_op(
-            title="Zellen löschen",
+            title=t("table.delete_cells_title"),
             message=f"{dir_label}...",
             estimated_cells=est_cells,
             fn=lambda cancel, progress: engine.delete_cells_shift(
@@ -2281,8 +2339,8 @@ class SpreadsheetTableView(QTableView):
         col_ref = model.snapshot.columns[col_idx]
         new_name, ok = QInputDialog.getText(
             self,
-            "Spalte umbenennen",
-            "Neuer Spaltenname:",
+            t("table.rename_col_title"),
+            t("table.rename_col_label"),
             text=col_ref.name,
         )
         if ok and new_name.strip():
@@ -2294,11 +2352,11 @@ class SpreadsheetTableView(QTableView):
         engine = self._get_engine()
         if model is None or engine is None or model.snapshot is None:
             return
-        default_name = f"Spalte_{len(model.snapshot.columns) + 1}"
+        default_name = f"{t('common.column_prefix')}_{len(model.snapshot.columns) + 1}"
         name, ok = QInputDialog.getText(
             self,
-            "Spalte einfügen",
-            "Spaltenname:",
+            t("table.insert_col_title"),
+            t("table.insert_col_label"),
             text=default_name,
         )
         if ok and name.strip():
@@ -2324,16 +2382,16 @@ class SpreadsheetTableView(QTableView):
         menu = QMenu(self)
         callbacks: dict[QAction, Callable[[], None]] = {}
 
-        act_insert_above = menu.addAction("Zeilen oberhalb einfügen...")
+        act_insert_above = menu.addAction(t("table.menu_insert_rows_above"))
         act_insert_above.setEnabled(not is_phantom)
         callbacks[act_insert_above] = lambda: self.insert_rows_interactive(row_idx)
 
-        act_insert_below = menu.addAction("Zeilen unterhalb einfügen...")
+        act_insert_below = menu.addAction(t("table.menu_insert_rows_below"))
         act_insert_below.setEnabled(not is_phantom)
         callbacks[act_insert_below] = lambda: self.insert_rows_interactive(row_idx + 1)
 
         menu.addSeparator()
-        act_delete = menu.addAction("Ausgewählte Zeilen löschen")
+        act_delete = menu.addAction(t("table.menu_delete_selected_rows"))
         act_delete.setEnabled(not is_phantom)
         callbacks[act_delete] = lambda: self.delete_selected_rows(fallback_row=row_idx)
         return menu, callbacks
@@ -2357,8 +2415,8 @@ class SpreadsheetTableView(QTableView):
             return
         count, ok = QInputDialog.getInt(
             self,
-            "Zeilen einfügen",
-            "Anzahl einzufügender Zeilen:",
+            t("table.insert_rows_title"),
+            t("table.insert_rows_label"),
             1,
             1,
             1_000_000,
@@ -2387,8 +2445,8 @@ class SpreadsheetTableView(QTableView):
         at_row = row_slices[0].start
         count = max(1, sum(sl.stop - sl.start for sl in row_slices))
         self._execute_engine_op(
-            title="Zeilen einfügen",
-            message=f"Füge {count:,} Zeile(n) ein...",
+            title=t("table.insert_rows_title"),
+            message=t("table.insert_rows_msg", count=count),
             estimated_cells=count,
             fn=lambda cancel, progress: engine.insert_rows(at_row, count),
         )
@@ -2428,8 +2486,8 @@ class SpreadsheetTableView(QTableView):
 
         est_cells = (tgt_slice.stop - tgt_slice.start) * len(col_ids)
         self._execute_engine_op(
-            title="Nach unten ausfüllen",
-            message=f"Fülle {est_cells:,} Zelle(n) nach unten aus...",
+            title=t("table.fill_down_title"),
+            message=t("table.fill_down_msg", count=est_cells),
             estimated_cells=est_cells,
             fn=lambda cancel, progress: engine.auto_fill(
                 source_rows=src_slice,
@@ -2437,6 +2495,7 @@ class SpreadsheetTableView(QTableView):
                 col_ids=col_ids,
                 cancel=cancel,
                 progress=progress,
+                copy_only=True,  # Calc Ctrl+D copies
             ),
         )
 
@@ -2488,8 +2547,8 @@ class SpreadsheetTableView(QTableView):
         est_cells = row_count * len(dst_col_ids)
 
         self._execute_engine_op(
-            title="Nach rechts ausfüllen",
-            message=f"Fülle {est_cells:,} Zelle(n) nach rechts aus...",
+            title=t("table.fill_right_title"),
+            message=t("table.fill_right_msg", count=est_cells),
             estimated_cells=est_cells,
             fn=lambda cancel, progress: engine._fill_right_columns(  # noqa: SLF001
                 src_col_id=src_col_id,
@@ -2559,8 +2618,8 @@ class SpreadsheetTableView(QTableView):
 
         total_del = sum(sl.stop - sl.start for sl in row_slices)
         self._execute_engine_op(
-            title="Zeilen löschen",
-            message=f"Lösche {total_del:,} Zeile(n)...",
+            title=t("table.delete_rows_title"),
+            message=t("table.delete_rows_msg", count=total_del),
             estimated_cells=total_del,
             fn=lambda cancel, progress: engine.delete_visual_rows(
                 row_slices, cancel=cancel, progress=progress

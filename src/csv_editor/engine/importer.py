@@ -47,14 +47,38 @@ from csv_editor.engine.types import (
     TableSnapshot,
     noop_progress,
 )
+from csv_editor.i18n import t
 
 # Windows-safe CSV field size limit (C long is 32-bit on 64-bit Windows).
 csv.field_size_limit(min(sys.maxsize, 2_147_483_647))
 
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
-_INT_RE = re.compile(r"^[+-]?\d+$")
-_FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_INT_PATTERN = r"^[+-]?\d+$"
+_FLOAT_PATTERN = r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$"
+_INT_RE = re.compile(_INT_PATTERN)
+_FLOAT_RE = re.compile(_FLOAT_PATTERN)
+
+
+def _can_parse_series_as_int64(non_empty: pl.Series) -> bool:
+    """Return True if every non-empty trimmed string fits Int64 syntax and range."""
+    if non_empty.len() == 0:
+        return True
+    if not bool(non_empty.str.contains(_INT_PATTERN).all()):
+        return False
+    return non_empty.cast(pl.Int64, strict=False).null_count() == 0
+
+
+def _can_parse_series_as_float64(non_empty: pl.Series) -> bool:
+    """Return True if every non-empty trimmed string fits finite Float64 syntax."""
+    if non_empty.len() == 0:
+        return True
+    if not bool(non_empty.str.contains(_FLOAT_PATTERN).all()):
+        return False
+    casted = non_empty.cast(pl.Float64, strict=False)
+    if casted.null_count() > 0:
+        return False
+    return bool(casted.is_finite().all())
 
 _BOM_ENCODINGS = frozenset(
     {"utf-8-sig", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"}
@@ -94,7 +118,7 @@ class _ByteCountingStream(io.RawIOBase):
             pct = min(99, int((self._bytes_read * 100) // self._total_bytes))
             if pct > self._last_reported_pct:
                 self._last_reported_pct = pct
-                self._progress(pct, f"Importiere CSV ({pct} %)...")
+                self._progress(pct, t("engine.importer.reading_pct", pct=pct))
         return n
 
     def tell(self) -> int:
@@ -300,9 +324,22 @@ def _widen_existing_ipc_file(
 def _rows_to_columns(
     rows: list[list[str]],
     num_cols: int,
+    trim_whitespace: bool = False,
 ) -> list[list[str | None]]:
     """Transpose row-major CSV rows into column-major lists padded/capped to num_cols."""
     cols: list[list[str | None]] = [[] for _ in range(num_cols)]
+    if trim_whitespace:
+        for row in rows:
+            row_len = len(row)
+            if row_len >= num_cols:
+                for c_idx in range(num_cols):
+                    cols[c_idx].append(row[c_idx].strip())
+            else:
+                for c_idx in range(row_len):
+                    cols[c_idx].append(row[c_idx].strip())
+                for c_idx in range(row_len, num_cols):
+                    cols[c_idx].append(None)
+        return cols
     for row in rows:
         row_len = len(row)
         if row_len >= num_cols:
@@ -390,7 +427,7 @@ def _try_polars_fast_import(
     if cancel is not None:
         cancel.raise_if_cancelled()
 
-    progress(2, f"Turbo-Import (Polars Multi-Core): {file_path.name}...")
+    progress(2, t("engine.importer.turbo_start", name=file_path.name))
     schema_overrides: dict[str, pl.DataType] | None = None
     has_non_auto_overrides = any(t != "auto" for t in cfg.column_types.values())
     try:
@@ -475,10 +512,12 @@ def _try_polars_fast_import(
     cast_exprs: list[pl.Expr] = []
     col_types: list[pa.DataType] = []
     auto_number_indices: set[int] = set()
+    auto_infer_trimmed_indices: set[int] = set()
     numeric_override_indices: set[int] = set()
     widened_to_text_cols: set[int] = set()
     col_unparsable: dict[int, dict[int, str]] = {}
 
+    col_prefix = t("common.column_prefix")
     for idx, (orig_name, dt) in enumerate(pl_schema.items()):
         p_name = f"c{idx}"
         physical_names.append(p_name)
@@ -487,45 +526,39 @@ def _try_polars_fast_import(
                 clean = raw_headers[idx]
             else:
                 clean = orig_name.lstrip("\ufeff").strip()
-            headers.append(clean if clean else f"Spalte_{idx + 1}")
+            headers.append(clean if clean else f"{col_prefix}_{idx + 1}")
         else:
-            headers.append(f"Spalte_{idx + 1}")
+            headers.append(f"{col_prefix}_{idx + 1}")
+
+        raw_str_expr = pl.col(orig_name).cast(pl.String, strict=False)
+        if cfg.trim_whitespace:
+            raw_str_expr = raw_str_expr.str.strip_chars()
 
         col_override = cfg.column_types.get(idx, "auto")
         date_mode = import_column_type_to_date_mode(col_override)
         if date_mode is not None:
             dt_expr = build_parse_datetime_expr(orig_name, date_mode)
             fmt_expr = format_datetime_expr(dt_expr, target_format=cfg.import_date_target_format)
-            cast_exprs.append(
-                pl.coalesce([fmt_expr, pl.col(orig_name).cast(pl.String, strict=False)]).alias(
-                    p_name
-                )
-            )
+            cast_exprs.append(pl.coalesce([fmt_expr, raw_str_expr]).alias(p_name))
             col_types.append(pa.string())
         elif col_override == "integer":
             cast_exprs.append(build_parse_int_expr(pl.col(orig_name)).alias(p_name))
-            cast_exprs.append(
-                pl.col(orig_name).cast(pl.String, strict=False).alias(f"__raw_{idx}")
-            )
+            cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.int64())
             numeric_override_indices.add(idx)
         elif col_override == "float":
             cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
-            cast_exprs.append(
-                pl.col(orig_name).cast(pl.String, strict=False).alias(f"__raw_{idx}")
-            )
+            cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.float64())
             numeric_override_indices.add(idx)
         elif col_override == "number":
             cast_exprs.append(build_parse_float_expr(pl.col(orig_name)).alias(p_name))
-            cast_exprs.append(
-                pl.col(orig_name).cast(pl.String, strict=False).alias(f"__raw_{idx}")
-            )
+            cast_exprs.append(raw_str_expr.alias(f"__raw_{idx}"))
             col_types.append(pa.int64())
             auto_number_indices.add(idx)
             numeric_override_indices.add(idx)
         elif col_override == "text" or cfg.all_as_text:
-            cast_exprs.append(pl.col(orig_name).cast(pl.String, strict=False).alias(p_name))
+            cast_exprs.append(raw_str_expr.alias(p_name))
             col_types.append(pa.string())
         elif dt.is_integer():
             cast_exprs.append(pl.col(orig_name).cast(pl.Int64, strict=True).alias(p_name))
@@ -534,8 +567,10 @@ def _try_polars_fast_import(
             cast_exprs.append(pl.col(orig_name).cast(pl.Float64, strict=True).alias(p_name))
             col_types.append(pa.float64())
         else:
-            cast_exprs.append(pl.col(orig_name).cast(pl.String, strict=False).alias(p_name))
+            cast_exprs.append(raw_str_expr.alias(p_name))
             col_types.append(pa.string())
+            if cfg.trim_whitespace and col_override == "auto":
+                auto_infer_trimmed_indices.add(idx)
 
     schema = pa.schema(
         [pa.field(p_name, dtype) for p_name, dtype in zip(physical_names, col_types, strict=True)]
@@ -594,6 +629,36 @@ def _try_polars_fast_import(
                     auto_number_indices.discard(c_idx)
                     widen_needed = True
 
+        # 2b. Re-infer / widen auto columns that Polars scanned as String due to whitespace
+        if auto_infer_trimmed_indices:
+            for c_idx in list(auto_infer_trimmed_indices):
+                s_col = chunk_df[physical_names[c_idx]]
+                non_empty = s_col.filter(s_col.is_not_null() & (s_col != ""))
+                if chunk_start == 0:
+                    if non_empty.len() == 0:
+                        auto_infer_trimmed_indices.discard(c_idx)
+                    elif _can_parse_series_as_int64(non_empty):
+                        col_types[c_idx] = pa.int64()
+                        widen_needed = True
+                    elif _can_parse_series_as_float64(non_empty):
+                        col_types[c_idx] = pa.float64()
+                        widen_needed = True
+                    else:
+                        auto_infer_trimmed_indices.discard(c_idx)
+                elif pa.types.is_int64(col_types[c_idx]):
+                    if not _can_parse_series_as_int64(non_empty):
+                        if _can_parse_series_as_float64(non_empty):
+                            col_types[c_idx] = pa.float64()
+                        else:
+                            col_types[c_idx] = pa.string()
+                            auto_infer_trimmed_indices.discard(c_idx)
+                        widen_needed = True
+                elif pa.types.is_float64(col_types[c_idx]):
+                    if not _can_parse_series_as_float64(non_empty):
+                        col_types[c_idx] = pa.string()
+                        auto_infer_trimmed_indices.discard(c_idx)
+                        widen_needed = True
+
         if widen_needed:
             schema = pa.schema(
                 [
@@ -640,6 +705,24 @@ def _try_polars_fast_import(
                         )
                     )["_m"]
                 arr = merged_s.to_arrow().cast(pa.string())
+            elif idx_c in auto_infer_trimmed_indices and pa.types.is_int64(pa_type):
+                num_s = chunk_df.select(
+                    pl.when(pl.col(p_name) == "")
+                    .then(None)
+                    .otherwise(pl.col(p_name))
+                    .cast(pl.Int64, strict=True)
+                    .alias("_v")
+                )["_v"]
+                arr = num_s.to_arrow().cast(pa.int64())
+            elif idx_c in auto_infer_trimmed_indices and pa.types.is_float64(pa_type):
+                num_s = chunk_df.select(
+                    pl.when(pl.col(p_name) == "")
+                    .then(None)
+                    .otherwise(pl.col(p_name))
+                    .cast(pl.Float64, strict=True)
+                    .alias("_v")
+                )["_v"]
+                arr = num_s.to_arrow().cast(pa.float64())
             elif idx_c in auto_number_indices and pa.types.is_int64(pa_type):
                 arr = s_c.cast(pl.Int64, strict=False).to_arrow().cast(pa.int64())
             else:
@@ -677,7 +760,7 @@ def _try_polars_fast_import(
                 pending_df = combined.slice(offset, rem) if rem > 0 else None
 
             pct = min(99, max(5, int((total_rows * 95) // max(est_rows, total_rows, 1))))
-            progress(pct, f"Turbo-Import ({total_rows:,} Zeilen)...")
+            progress(pct, t("engine.importer.turbo_progress", rows=total_rows))
 
         if pending_df is not None and pending_df.height > 0:
             if cancel is not None:
@@ -698,7 +781,7 @@ def _try_polars_fast_import(
             if row_map and c_idx < len(physical_names):
                 unparsable_overrides_out[physical_names[c_idx]] = row_map
 
-    progress(100, f"Turbo-Import abgeschlossen ({total_rows:,} Zeilen).")
+    progress(100, t("engine.importer.turbo_done", rows=total_rows))
     column_refs = tuple(
         ColumnRef(
             col_id=p_name,
@@ -715,7 +798,7 @@ def _try_polars_fast_import(
         )
     )
     return TableSnapshot(
-        description=f"Datei geöffnet (Turbo): {file_path.name}",
+        description=t("engine.importer.turbo_opened", name=file_path.name),
         physical_row_count=total_rows,
         columns=column_refs,
         base_row_ids_path=None,
@@ -885,12 +968,13 @@ def import_csv_to_ipc(
         if schema is None:
             # First batch: allow header width to expand if any row in Batch 0 is wider
             max_width = max([len(headers), *(len(r) for r in batch_rows)], default=0)
+            col_prefix = t("common.column_prefix")
             while len(headers) < max_width:
-                headers.append(f"Spalte_{len(headers) + 1}")
+                headers.append(f"{col_prefix}_{len(headers) + 1}")
             num_cols = len(headers)
             physical_names = [f"c{idx}" for idx in range(num_cols)]
 
-            col_lists = _rows_to_columns(batch_rows, num_cols)
+            col_lists = _rows_to_columns(batch_rows, num_cols, trim_whitespace=cfg.trim_whitespace)
             if cfg.column_types:
                 for c_idx in range(num_cols):
                     d_mode = import_column_type_to_date_mode(cfg.column_types.get(c_idx, "auto"))
@@ -949,7 +1033,7 @@ def import_csv_to_ipc(
 
         # Subsequent batches
         num_cols = len(headers)
-        col_lists = _rows_to_columns(batch_rows, num_cols)
+        col_lists = _rows_to_columns(batch_rows, num_cols, trim_whitespace=cfg.trim_whitespace)
         if cfg.column_types:
             for c_idx in range(num_cols):
                 d_mode = import_column_type_to_date_mode(cfg.column_types.get(c_idx, "auto"))
@@ -1009,7 +1093,7 @@ def import_csv_to_ipc(
         total_rows += len(batch_rows)
 
     try:
-        progress(0, f"Öffne {file_path.name}...")
+        progress(0, t("engine.importer.opening", name=file_path.name))
         raw_fh = open(file_path, "rb", buffering=0)
         counting_stream = _ByteCountingStream(raw_fh, total_bytes, cancel, progress)
         buffered = io.BufferedReader(counting_stream, buffer_size=1024 * 1024)
@@ -1059,8 +1143,9 @@ def import_csv_to_ipc(
                     continue
 
                 if not header_consumed:
+                    col_prefix = t("common.column_prefix")
                     headers = [
-                        cell.strip() if cell.strip() else f"Spalte_{idx + 1}"
+                        cell.strip() if cell.strip() else f"{col_prefix}_{idx + 1}"
                         for idx, cell in enumerate(row)
                     ]
                     header_consumed = True
@@ -1081,7 +1166,7 @@ def import_csv_to_ipc(
             text_stream.close()
 
         _close_writer()
-        progress(100, f"Import abgeschlossen ({total_rows:,} Zeilen).")
+        progress(100, t("engine.importer.done", rows=total_rows))
 
     except BaseException:
         _abort_writer()
@@ -1112,7 +1197,7 @@ def import_csv_to_ipc(
     )
 
     return TableSnapshot(
-        description=f"Datei geöffnet: {file_path.name}",
+        description=t("engine.importer.opened", name=file_path.name),
         physical_row_count=total_rows,
         columns=column_refs,
         base_row_ids_path=None,

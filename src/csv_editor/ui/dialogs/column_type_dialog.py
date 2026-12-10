@@ -25,7 +25,10 @@ from PySide6.QtWidgets import (
 )
 
 from csv_editor.engine.csv_engine import CsvEngine
-from csv_editor.engine.numbers import COLUMN_TARGET_TYPE_OPTIONS, DECIMAL_SEPARATOR_OPTIONS
+from csv_editor.engine.numbers import (
+    get_column_target_type_options,
+    get_decimal_separator_options,
+)
 from csv_editor.engine.types import (
     ColumnRef,
     ColumnTargetType,
@@ -34,17 +37,18 @@ from csv_editor.engine.types import (
     UnparsableNumberPolicy,
     excel_col_name,
 )
+from csv_editor.i18n import t
 
 
 def _dtype_badge(col: ColumnRef) -> str:
     dtype_s = str(col.dtype)
     if "Int" in dtype_s:
-        return "Ganzzahl (Int64)"
+        return t("dialogs.column_type.dtype_int")
     if "Float" in dtype_s:
-        return "Dezimalzahl (Float64)"
+        return t("dialogs.column_type.dtype_float")
     if "Bool" in dtype_s:
-        return "Wahrheitswert"
-    return "Text (String)"
+        return t("dialogs.column_type.dtype_bool")
+    return t("dialogs.column_type.dtype_string")
 
 
 def _is_numeric_col(col: ColumnRef) -> bool:
@@ -54,14 +58,14 @@ def _is_numeric_col(col: ColumnRef) -> bool:
 
 def _scalar_type_label(val: object) -> str:
     if val is None:
-        return "Leer"
+        return t("common.empty")
     if isinstance(val, bool):
-        return "Bool"
+        return t("dialogs.column_type.scalar_bool")
     if isinstance(val, int):
-        return "Ganzzahl"
+        return t("dialogs.column_type.scalar_int")
     if isinstance(val, float):
-        return "Dezimalzahl"
-    return "Text"
+        return t("dialogs.column_type.scalar_float")
+    return t("dialogs.column_type.scalar_text")
 
 
 class ColumnTypeDialog(QDialog):
@@ -84,7 +88,7 @@ class ColumnTypeDialog(QDialog):
         if not self._initial_col_ids and columns:
             self._initial_col_ids = [columns[0].col_id]
 
-        self.setWindowTitle("Spaltentyp ändern (Text / Zahl)")
+        self.setWindowTitle(t("dialogs.column_type.title"))
         self.resize(820, 520)
 
         self._build_ui()
@@ -104,13 +108,13 @@ class ColumnTypeDialog(QDialog):
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
 
-        src_group = QGroupBox("Spalte && Ziel-Datentyp", left_widget)
+        src_group = QGroupBox(t("dialogs.column_type.group_source"), left_widget)
         src_form = QFormLayout(src_group)
 
         self.column_combo = QComboBox(src_group)
         if len(self._initial_col_ids) > 1:
             self.column_combo.addItem(
-                f"Alle {len(self._initial_col_ids)} ausgewählten Spalten",
+                t("dialogs.column_type.all_selected_cols", count=len(self._initial_col_ids)),
                 "__multi__",
             )
         for idx, col in enumerate(self._columns):
@@ -123,16 +127,15 @@ class ColumnTypeDialog(QDialog):
             found = self.column_combo.findData(self._initial_col_ids[0])
             if found >= 0:
                 self.column_combo.setCurrentIndex(found)
-        src_form.addRow("Spalte:", self.column_combo)
+        src_form.addRow(t("dialogs.column_type.column_label"), self.column_combo)
 
         self.target_type_combo = QComboBox(src_group)
-        for label, t_val in COLUMN_TARGET_TYPE_OPTIONS:
+        for label, t_val in get_column_target_type_options():
             self.target_type_combo.addItem(label, t_val)
-        src_form.addRow("Neuer Datentyp:", self.target_type_combo)
+        src_form.addRow(t("dialogs.column_type.new_dtype_label"), self.target_type_combo)
 
         hint_lbl = QLabel(
-            "Zahlen-Spalten sortieren numerisch (-5, 2, 10, 100.5). "
-            "Text-Spalten sortieren alphabetisch und behalten führende Nullen.",
+            t("dialogs.column_type.sort_hint"),
             src_group,
         )
         hint_lbl.setWordWrap(True)
@@ -140,30 +143,28 @@ class ColumnTypeDialog(QDialog):
         src_form.addRow("", hint_lbl)
         left_layout.addWidget(src_group)
 
-        num_group = QGroupBox("Zahlen-Erkennung", left_widget)
+        num_group = QGroupBox(t("dialogs.column_type.group_parsing"), left_widget)
         num_form = QFormLayout(num_group)
 
         self.decimal_combo = QComboBox(num_group)
-        for label, sep_mode in DECIMAL_SEPARATOR_OPTIONS:
+        for label, sep_mode in get_decimal_separator_options():
             self.decimal_combo.addItem(label, sep_mode)
-        num_form.addRow("Dezimaltrennzeichen:", self.decimal_combo)
+        num_form.addRow(t("dialogs.column_type.decimal_sep"), self.decimal_combo)
 
         self.unparsable_combo = QComboBox(num_group)
-        self.unparsable_combo.addItem(
-            "Als leere Zelle übernehmen (strikter Zahlentyp)", "null"
-        )
-        self.unparsable_combo.addItem("Unverändert als Text behalten", "keep_text")
-        num_form.addRow("Nicht-numerische Werte:", self.unparsable_combo)
+        self.unparsable_combo.addItem(t("dialogs.column_type.unparsable_null"), "null")
+        self.unparsable_combo.addItem(t("dialogs.column_type.unparsable_keep_text"), "keep_text")
+        num_form.addRow(t("dialogs.column_type.unparsable_label"), self.unparsable_combo)
         left_layout.addWidget(num_group)
 
-        opt_group = QGroupBox("Ausgabe", left_widget)
+        opt_group = QGroupBox(t("dialogs.column_type.group_output"), left_widget)
         opt_layout = QVBoxLayout(opt_group)
         mode_row = QHBoxLayout()
-        self.in_place_radio = QRadioButton("Spalte überschreiben", opt_group)
-        self.new_col_radio = QRadioButton("Neue Spalte:", opt_group)
+        self.in_place_radio = QRadioButton(t("dialogs.column_type.overwrite_col"), opt_group)
+        self.new_col_radio = QRadioButton(t("dialogs.column_type.new_col"), opt_group)
         self.in_place_radio.setChecked(True)
         self.new_col_name_edit = QLineEdit(opt_group)
-        self.new_col_name_edit.setPlaceholderText("Optionaler Spaltenname")
+        self.new_col_name_edit.setPlaceholderText(t("dialogs.column_type.new_col_placeholder"))
         self.new_col_name_edit.setEnabled(False)
         mode_row.addWidget(self.in_place_radio)
         mode_row.addWidget(self.new_col_radio)
@@ -180,13 +181,19 @@ class ColumnTypeDialog(QDialog):
         right_layout.setContentsMargins(6, 0, 0, 0)
 
         self.preview_info_label = QLabel(
-            "<b>Live-Vorschau (bis zu 20 Beispielwerte):</b>", right_widget
+            t("dialogs.column_type.preview_initial"), right_widget
         )
         right_layout.addWidget(self.preview_info_label)
 
         self.preview_table = QTableWidget(right_widget)
         self.preview_table.setColumnCount(3)
-        self.preview_table.setHorizontalHeaderLabels(["Original", "Konvertiert", "Zieltyp"])
+        self.preview_table.setHorizontalHeaderLabels(
+            [
+                t("common.original"),
+                t("dialogs.column_type.col_converted"),
+                t("dialogs.column_type.col_target_type"),
+            ]
+        )
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setWordWrap(False)
@@ -210,10 +217,10 @@ class ColumnTypeDialog(QDialog):
         )
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Anwenden")
+            ok_btn.setText(t("common.apply"))
         cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_btn is not None:
-            cancel_btn.setText("Abbrechen")
+            cancel_btn.setText(t("common.cancel"))
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -287,12 +294,12 @@ class ColumnTypeDialog(QDialog):
         try:
             pairs = self._engine.preview_column_type_conversion(cfg, max_samples=20)
         except Exception as exc:  # noqa: BLE001
-            self.preview_info_label.setText(f"<b>Vorschau-Hinweis:</b> {exc}")
+            self.preview_info_label.setText(t("dialogs.column_type.preview_error", error=exc))
             self.preview_table.setRowCount(0)
             return
 
         self.preview_info_label.setText(
-            f"<b>Live-Vorschau ({len(pairs)} Beispielwerte):</b>"
+            t("dialogs.column_type.preview_count", count=len(pairs))
         )
         self.preview_table.setRowCount(len(pairs))
         bold_font = QFont(self.preview_table.font())
@@ -313,6 +320,10 @@ class ColumnTypeDialog(QDialog):
     def _validate_and_accept(self) -> None:
         cfg = self.get_config()
         if not cfg.col_ids:
-            QMessageBox.warning(self, "Keine Spalte", "Bitte wählen Sie mindestens eine Spalte.")
+            QMessageBox.warning(
+                self,
+                t("dialogs.column_type.no_col_title"),
+                t("dialogs.column_type.no_col_msg"),
+            )
             return
         self.accept()

@@ -28,6 +28,7 @@ from csv_editor.engine.types import (
     OperationCancelledError,
     ProgressCallback,
 )
+from csv_editor.i18n import t
 
 TaskCallable = Callable[[CancelToken, ProgressCallback], Any]
 
@@ -106,7 +107,7 @@ class ProgressDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        self._cancel_button = QPushButton("Abbrechen", self)
+        self._cancel_button = QPushButton(t("common.cancel"), self)
         self._cancel_button.clicked.connect(self.request_cancel)
         btn_row.addWidget(self._cancel_button)
         layout.addLayout(btn_row)
@@ -130,7 +131,7 @@ class ProgressDialog(QDialog):
         if not self._cancel_token.is_cancelled:
             self._cancel_token.cancel()
         self._cancel_button.setEnabled(False)
-        self._status_label.setText("Breche ab...")
+        self._status_label.setText(t("workers.cancelling"))
 
     def mark_finished(self) -> None:
         """Allow the dialog to close cleanly once the background task has terminated."""

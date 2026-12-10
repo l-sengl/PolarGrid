@@ -13,7 +13,19 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-from PySide6.QtCore import QSettings, Qt, QThreadPool, QTimer
+from PySide6.QtCore import (
+    QItemSelectionModel,
+    QLibraryInfo,
+    QLocale,
+    QPointF,
+    QProcess,
+    QRectF,
+    QSettings,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QTranslator,
+)
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -65,6 +77,22 @@ from csv_editor.engine.types import (
     SortSpec,
     TableSnapshot,
 )
+from csv_editor.engine.user_config import (
+    UserConfig,
+    default_config_path,
+    load_user_config,
+    save_user_config,
+)
+from csv_editor.i18n import (
+    DEFAULT_LANGUAGE,
+    SETTINGS_APP,
+    SETTINGS_LANGUAGE_KEY,
+    SETTINGS_ORG,
+    available_languages,
+    get_language,
+    set_language,
+    t,
+)
 from csv_editor.ui.dialogs.autofilter import AutoFilterDialog
 from csv_editor.ui.dialogs.column_type_dialog import ColumnTypeDialog
 from csv_editor.ui.dialogs.date_format_dialog import DateFormatDialog
@@ -79,6 +107,7 @@ from csv_editor.ui.dialogs.mass_ops import (
 from csv_editor.ui.dialogs.mojibake_repair import MojibakeRepairDialog
 from csv_editor.ui.dialogs.python_calc import PythonCalcDialog
 from csv_editor.ui.dialogs.recipe_panel import RecipePanelDialog
+from csv_editor.ui.dialogs.settings_dialog import SettingsDialog
 from csv_editor.ui.dialogs.sort_dialog import SortDialog
 from csv_editor.ui.dialogs.text_to_cols import TextToColumnsDialog
 from csv_editor.ui.formula_bar import FormulaBar
@@ -184,6 +213,108 @@ def _create_history_arrow_icon(
     return icon
 
 
+def _render_file_icon_pixmap(
+    kind: Literal["open", "save", "save_as"],
+    color: QColor,
+    logical_size: int = 16,
+    dpr: float = 1.0,
+    accent: QColor | None = None,
+    backdrop: QColor | None = None,
+) -> QPixmap:
+    """Render a crisp vector folder / floppy-disk (+ pencil badge) icon pixmap."""
+    px_size = max(16, int(round(logical_size * dpr)))
+    pm = QPixmap(px_size, px_size)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+
+    accent = accent if accent is not None else color
+    backdrop = backdrop if backdrop is not None else QColor(Qt.GlobalColor.white)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(color)
+    pen.setWidthF(1.4)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    scale = logical_size / 16.0
+    painter.scale(scale, scale)
+
+    if kind == "open":
+        back = QPainterPath()
+        back.moveTo(1.5, 13.5)
+        back.lineTo(1.5, 3.5)
+        back.lineTo(6.0, 3.5)
+        back.lineTo(7.5, 5.2)
+        back.lineTo(12.5, 5.2)
+        back.lineTo(12.5, 7.0)
+        painter.drawPath(back)
+        front = QPainterPath()
+        front.moveTo(1.5, 13.5)
+        front.lineTo(3.8, 7.0)
+        front.lineTo(14.8, 7.0)
+        front.lineTo(12.5, 13.5)
+        front.closeSubpath()
+        painter.drawPath(front)
+    else:
+        body = QPainterPath()
+        body.moveTo(2.0, 2.0)
+        body.lineTo(11.5, 2.0)
+        body.lineTo(14.0, 4.5)
+        body.lineTo(14.0, 14.0)
+        body.lineTo(2.0, 14.0)
+        body.closeSubpath()
+        painter.drawPath(body)
+        painter.drawRect(QRectF(4.5, 2.0, 5.0, 3.6))
+        painter.drawRect(QRectF(4.5, 8.4, 7.0, 5.6))
+        if kind == "save_as":
+            # Large coloured "A" badge (Save **A**s) in the lower-right corner.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(backdrop)
+            painter.drawRoundedRect(QRectF(6.0, 6.0, 10.0, 10.0), 2.5, 2.5)
+            # Vector "A" (font independent): two legs + crossbar.
+            a_pen = QPen(accent)
+            a_pen.setWidthF(2.0)
+            a_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            a_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(a_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            letter = QPainterPath()
+            letter.moveTo(7.6, 14.6)
+            letter.lineTo(11.0, 7.4)
+            letter.lineTo(14.4, 14.6)
+            painter.drawPath(letter)
+            painter.drawLine(QPointF(8.9, 12.2), QPointF(13.1, 12.2))
+
+    painter.end()
+    return pm
+
+
+def _create_file_action_icon(
+    kind: Literal["open", "save", "save_as"],
+    palette: QPalette,
+) -> QIcon:
+    """Create a theme-aware vector file icon with normal and disabled states."""
+    icon = QIcon()
+    normal_color = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.ButtonText)
+    disabled_color = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText)
+    window = palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Window)
+    accent_on = QColor("#e8590c")
+    accent_off = disabled_color
+    for dpr in (1.0, 2.0):
+        icon.addPixmap(
+            _render_file_icon_pixmap(kind, normal_color, 16, dpr, accent_on, window),
+            QIcon.Mode.Normal,
+            QIcon.State.Off,
+        )
+        icon.addPixmap(
+            _render_file_icon_pixmap(kind, disabled_color, 16, dpr, accent_off, window),
+            QIcon.Mode.Disabled,
+            QIcon.State.Off,
+        )
+    return icon
+
+
 def _detect_concrete_eol(
     path: Path | None,
     line_terminator: LineTerminatorOption = "auto",
@@ -214,9 +345,12 @@ class MainWindow(QMainWindow):
         engine: CsvEngine | None = None,
         parent: QWidget | None = None,
         confirm_unsaved_on_close: bool | None = None,
+        config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine if engine is not None else CsvEngine()
+        self._config_path: Path | None = config_path
+        self._user_config: UserConfig = UserConfig()
         self._current_file: Path | None = None
         self._clean_snapshot: TableSnapshot | None = None
         self._active_export_template: CsvExportConfig | None = None
@@ -237,7 +371,7 @@ class MainWindow(QMainWindow):
         self._stats_cancel: CancelToken | None = None
         self._stats_workers: set[TaskWorker] = set()
 
-        self.setWindowTitle("CSV Editor (10M+ Zeilen)")
+        self.setWindowTitle(t("window.title_empty"))
         self.resize(1200, 760)
         self.setAcceptDrops(True)
 
@@ -276,8 +410,7 @@ class MainWindow(QMainWindow):
 
         self._build_actions_and_menus()
         self._build_status_bar()
-        self._init_memory_mode_from_settings()
-        self._init_number_display_format_from_settings()
+        self._init_user_config()
         self._update_ui_state()
 
         self._stats_timer = QTimer(self)
@@ -346,141 +479,146 @@ class MainWindow(QMainWindow):
 
     def _build_actions_and_menus(self) -> None:
         # Actions
-        self.action_open = QAction("Öffnen...", self)
+        self.action_new = QAction(t("menu.actions.new_csv"), self)
+        self.action_new.setShortcut(QKeySequence.StandardKey.New)
+        self.action_new.setToolTip(t("menu.actions.new_csv_tooltip"))
+        self.action_new.triggered.connect(lambda: self.new_document())
+
+        self.action_open = QAction(t("menu.actions.open"), self)
         self.action_open.setShortcut(QKeySequence.StandardKey.Open)
+        self.action_open.setIcon(_create_file_action_icon("open", self.palette()))
+        self.action_open.setToolTip(t("menu.actions.open_tooltip"))
         self.action_open.triggered.connect(self.open_file_dialog)
 
-        self.action_save = QAction("Speichern", self)
+        self.action_save = QAction(t("menu.actions.save"), self)
         self.action_save.setShortcut(QKeySequence.StandardKey.Save)
+        self.action_save.setIcon(_create_file_action_icon("save", self.palette()))
+        self.action_save.setToolTip(t("menu.actions.save_tooltip"))
         self.action_save.triggered.connect(lambda: self.save_current_file())
 
-        self.action_export = QAction("Speichern unter", self)
+        self.action_export = QAction(t("menu.actions.save_as"), self)
         self.action_export.setShortcut(QKeySequence("Ctrl+Shift+S"))
-        self.action_export.setToolTip("Speichern unter / Exportieren (Strg+Umschalt+S)")
+        self.action_export.setIcon(_create_file_action_icon("save_as", self.palette()))
+        self.action_export.setToolTip(t("menu.actions.save_as_tooltip"))
         self.action_export.triggered.connect(lambda: self.export_file_dialog())
 
-        self.action_run_template = QAction("Vorlage ausführen...", self)
+        self.action_run_template = QAction(t("menu.actions.run_template"), self)
         self.action_run_template.triggered.connect(self.run_template_file_dialog)
 
-        self.action_exit = QAction("Beenden", self)
+        self.action_exit = QAction(t("menu.actions.exit"), self)
         self.action_exit.setShortcut(QKeySequence.StandardKey.Quit)
         self.action_exit.triggered.connect(self.close)
 
-        self.action_undo = QAction("Rückgängig", self)
+        self.action_undo = QAction(t("menu.actions.undo"), self)
         self.action_undo.setIcon(_create_history_arrow_icon("undo", self.palette()))
         self.action_undo.setIconText("↩")
-        self.action_undo.setToolTip("Rückgängig (Strg+Z)")
+        self.action_undo.setToolTip(t("menu.actions.undo_tooltip"))
         self.action_undo.setShortcut(QKeySequence.StandardKey.Undo)
         self.action_undo.triggered.connect(self.perform_undo)
 
-        self.action_redo = QAction("Wiederholen", self)
+        self.action_redo = QAction(t("menu.actions.redo"), self)
         self.action_redo.setIcon(_create_history_arrow_icon("redo", self.palette()))
         self.action_redo.setIconText("↪")
-        self.action_redo.setToolTip("Wiederholen (Strg+Y)")
+        self.action_redo.setToolTip(t("menu.actions.redo_tooltip"))
         self.action_redo.setShortcut(QKeySequence.StandardKey.Redo)
         self.action_redo.triggered.connect(self.perform_redo)
 
-        self.action_copy = QAction("Kopieren", self)
+        self.action_copy = QAction(t("menu.actions.copy"), self)
         self.action_copy.triggered.connect(self._table_view.copy_selection)
 
-        self.action_cut = QAction("Ausschneiden", self)
+        self.action_cut = QAction(t("menu.actions.cut"), self)
         self.action_cut.triggered.connect(self._table_view.cut_selection)
 
-        self.action_paste = QAction("Einfügen", self)
+        self.action_paste = QAction(t("menu.actions.paste"), self)
         self.action_paste.triggered.connect(self._table_view.paste_from_clipboard)
 
-        self.action_clear = QAction("Auswahl leeren", self)
+        self.action_clear = QAction(t("menu.actions.clear_selection"), self)
         self.action_clear.triggered.connect(self._table_view.clear_selection)
 
-        self.action_insert_rows = QAction("Zeile(n) einfügen (Strg++)", self)
+        self.action_insert_rows = QAction(t("menu.actions.insert_rows"), self)
         self.action_insert_rows.triggered.connect(self._table_view.insert_rows_above_selection)
 
-        self.action_delete_rows = QAction("Ausgewählte Zeilen löschen (Strg+-)", self)
+        self.action_delete_rows = QAction(t("menu.actions.delete_rows"), self)
         self.action_delete_rows.triggered.connect(self._table_view.delete_selected_rows)
 
-        self.action_fill_down = QAction("Nach unten ausfüllen (Strg+D)", self)
+        self.action_fill_down = QAction(t("menu.actions.fill_down"), self)
         self.action_fill_down.triggered.connect(self._table_view.fill_down_selection)
 
-        self.action_fill_right = QAction("Nach rechts ausfüllen (Strg+R)", self)
+        self.action_fill_right = QAction(t("menu.actions.fill_right"), self)
         self.action_fill_right.triggered.connect(self._table_view.fill_right_selection)
 
-        self.action_goto = QAction("Gehe zu Zeile / Zelle...", self)
+        self.action_goto = QAction(t("menu.actions.goto"), self)
         self.action_goto.setShortcut(QKeySequence("Ctrl+G"))
         self.action_goto.triggered.connect(self.open_goto_dialog)
 
-        self.action_find = QAction("Suchen...", self)
+        self.action_find = QAction(t("menu.actions.find"), self)
         self.action_find.setShortcut(QKeySequence.StandardKey.Find)
         self.action_find.triggered.connect(self.open_find_dialog)
 
-        self.action_replace = QAction("Ersetzen...", self)
+        self.action_replace = QAction(t("menu.actions.replace"), self)
         self.action_replace.setShortcut(QKeySequence("Ctrl+H"))
         self.action_replace.triggered.connect(self.open_replace_dialog)
 
-        self.action_sort = QAction("Sortieren...", self)
+        self.action_sort = QAction(t("menu.actions.sort"), self)
         self.action_sort.triggered.connect(self.open_sort_dialog)
 
-        self.action_reset_filters = QAction("Alle Filter zurücksetzen", self)
+        self.action_reset_filters = QAction(t("menu.actions.reset_filters"), self)
         self.action_reset_filters.triggered.connect(self.reset_all_filters)
 
         self.action_delete_visible_filtered = QAction(
-            "Aktuell sichtbare (gefilterte) Zeilen löschen", self
+            t("menu.actions.delete_visible_filtered"), self
         )
-        self.action_delete_visible_filtered.setIconText("Angezeigte Reihen löschen")
+        self.action_delete_visible_filtered.setIconText(
+            t("menu.actions.delete_visible_filtered_icon")
+        )
         self.action_delete_visible_filtered.setToolTip(
-            "Löscht alle aktuell unter dem aktiven Filter angezeigten Zeilen "
-            "(rückgängig machbar mit Strg+Z)"
+            t("menu.actions.delete_visible_filtered_tooltip")
         )
         self.action_delete_visible_filtered.triggered.connect(
             lambda: self.delete_filtered_rows_action(keep_instead_of_delete=False)
         )
 
-        self.action_keep_only_filtered = QAction(
-            "Nicht sichtbare Zeilen löschen (nur gefilterte behalten)", self
-        )
-        self.action_keep_only_filtered.setIconText("Versteckte Reihen löschen")
-        self.action_keep_only_filtered.setToolTip(
-            "Löscht alle durch den aktuellen Filter ausgeblendeten Zeilen und behält "
-            "nur die angezeigten Zeilen (rückgängig machbar mit Strg+Z)"
-        )
+        self.action_keep_only_filtered = QAction(t("menu.actions.keep_only_filtered"), self)
+        self.action_keep_only_filtered.setIconText(t("menu.actions.keep_only_filtered_icon"))
+        self.action_keep_only_filtered.setToolTip(t("menu.actions.keep_only_filtered_tooltip"))
         self.action_keep_only_filtered.triggered.connect(
             lambda: self.delete_filtered_rows_action(keep_instead_of_delete=True)
         )
 
-        self.action_delete_every_nth = QAction("Jede n-te Zeile löschen...", self)
+        self.action_delete_every_nth = QAction(t("menu.actions.delete_every_nth"), self)
         self.action_delete_every_nth.triggered.connect(self.open_delete_every_nth_dialog)
 
-        self.action_deduplicate = QAction("Duplikate entfernen...", self)
+        self.action_deduplicate = QAction(t("menu.actions.deduplicate"), self)
         self.action_deduplicate.triggered.connect(self.open_deduplicate_dialog)
 
-        self.action_transform_text = QAction("Text bereinigen / umwandeln...", self)
+        self.action_transform_text = QAction(t("menu.actions.transform_text"), self)
         self.action_transform_text.triggered.connect(self.open_text_transform_dialog)
 
-        self.action_text_to_cols = QAction("Text in Spalten...", self)
+        self.action_text_to_cols = QAction(t("menu.actions.text_to_cols"), self)
         self.action_text_to_cols.triggered.connect(self.open_text_to_columns_dialog)
 
-        self.action_mojibake_repair = QAction("Encoding / Mojibake reparieren...", self)
+        self.action_mojibake_repair = QAction(t("menu.actions.mojibake_repair"), self)
         self.action_mojibake_repair.triggered.connect(lambda: self.open_mojibake_dialog(None))
 
-        self.action_column_type = QAction("Spaltentyp ändern (Text / Zahl)...", self)
+        self.action_column_type = QAction(t("menu.actions.column_type"), self)
         self.action_column_type.triggered.connect(lambda: self.open_column_type_dialog(None))
 
-        self.action_date_format = QAction("Datumsformat umstellen...", self)
+        self.action_date_format = QAction(t("menu.actions.date_format"), self)
         self.action_date_format.setShortcut(QKeySequence("Ctrl+1"))
         self.action_date_format.triggered.connect(lambda: self.open_date_format_dialog(None))
 
-        self.action_python_calc = QAction("Berechnete Spalten", self)
+        self.action_python_calc = QAction(t("menu.actions.python_calc"), self)
         self.action_python_calc.setShortcut(QKeySequence("Ctrl+E"))
-        self.action_python_calc.setToolTip(
-            "Berechnete Spalten & Python-/Polars-Transformation (Strg+E)"
-        )
+        self.action_python_calc.setToolTip(t("menu.actions.python_calc_tooltip"))
         self.action_python_calc.triggered.connect(self.open_python_calc_dialog)
 
-        self.action_recipe_panel = QAction("Rezept && Automatisierung...", self)
+        self.action_recipe_panel = QAction(t("menu.actions.recipe_panel"), self)
         self.action_recipe_panel.triggered.connect(lambda: self.open_recipe_panel(None))
 
         # Menu bar
         menu_bar = self.menuBar()
-        file_menu = menu_bar.addMenu("&Datei")
+        file_menu = menu_bar.addMenu(t("menu.file"))
+        file_menu.addAction(self.action_new)
         file_menu.addAction(self.action_open)
         file_menu.addAction(self.action_save)
         file_menu.addAction(self.action_export)
@@ -489,7 +627,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(self.action_exit)
 
-        edit_menu = menu_bar.addMenu("&Bearbeiten")
+        edit_menu = menu_bar.addMenu(t("menu.edit"))
         edit_menu.addAction(self.action_undo)
         edit_menu.addAction(self.action_redo)
         edit_menu.addSeparator()
@@ -507,7 +645,7 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.action_find)
         edit_menu.addAction(self.action_replace)
 
-        data_menu = menu_bar.addMenu("&Daten")
+        data_menu = menu_bar.addMenu(t("menu.data"))
         data_menu.addAction(self.action_sort)
         data_menu.addAction(self.action_reset_filters)
         data_menu.addSeparator()
@@ -525,20 +663,20 @@ class MainWindow(QMainWindow):
         data_menu.addAction(self.action_python_calc)
         data_menu.addAction(self.action_recipe_panel)
 
-        view_menu = menu_bar.addMenu("&Ansicht")
-        mem_menu = view_menu.addMenu("Speichermodus")
+        view_menu = menu_bar.addMenu(t("menu.view"))
+        mem_menu = view_menu.addMenu(t("menu.memory_mode"))
         mem_group = QActionGroup(self)
         mem_group.setExclusive(True)
 
-        self.action_mem_auto = QAction("Automatisch (empfohlen)", self)
+        self.action_mem_auto = QAction(t("common.memory_modes.auto"), self)
         self.action_mem_auto.setCheckable(True)
         self.action_mem_auto.triggered.connect(lambda: self.apply_memory_mode("auto"))
 
-        self.action_mem_eco = QAction("Sparsam — 8 GB Laptop (< 500 MB)", self)
+        self.action_mem_eco = QAction(t("common.memory_modes.eco"), self)
         self.action_mem_eco.setCheckable(True)
         self.action_mem_eco.triggered.connect(lambda: self.apply_memory_mode("eco"))
 
-        self.action_mem_turbo = QAction("Turbo — Workstation / AWS...", self)
+        self.action_mem_turbo = QAction(t("common.memory_modes.turbo_menu"), self)
         self.action_mem_turbo.setCheckable(True)
         self.action_mem_turbo.triggered.connect(self.configure_turbo_memory_mode)
 
@@ -546,29 +684,31 @@ class MainWindow(QMainWindow):
             mem_group.addAction(act)
             mem_menu.addAction(act)
 
-        num_fmt_menu = view_menu.addMenu("Zahlenformat")
+        num_fmt_menu = view_menu.addMenu(t("menu.number_format"))
         num_fmt_group = QActionGroup(self)
         num_fmt_group.setExclusive(True)
 
-        self.action_num_fmt_international = QAction("International (1,234.56)", self)
+        self.action_num_fmt_international = QAction(
+            t("common.number_formats.international"), self
+        )
         self.action_num_fmt_international.setCheckable(True)
         self.action_num_fmt_international.triggered.connect(
             lambda: self.apply_number_display_format("international")
         )
 
-        self.action_num_fmt_german = QAction("Deutsch (1.234,56)", self)
+        self.action_num_fmt_german = QAction(t("common.number_formats.german"), self)
         self.action_num_fmt_german.setCheckable(True)
         self.action_num_fmt_german.triggered.connect(
             lambda: self.apply_number_display_format("german")
         )
 
-        self.action_num_fmt_dot_only = QAction("Nur Dezimalpunkt (1234.56)", self)
+        self.action_num_fmt_dot_only = QAction(t("common.number_formats.dot_only"), self)
         self.action_num_fmt_dot_only.setCheckable(True)
         self.action_num_fmt_dot_only.triggered.connect(
             lambda: self.apply_number_display_format("dot_only")
         )
 
-        self.action_num_fmt_comma_only = QAction("Nur Dezimalkomma (1234,56)", self)
+        self.action_num_fmt_comma_only = QAction(t("common.number_formats.comma_only"), self)
         self.action_num_fmt_comma_only.setCheckable(True)
         self.action_num_fmt_comma_only.triggered.connect(
             lambda: self.apply_number_display_format("comma_only")
@@ -583,8 +723,32 @@ class MainWindow(QMainWindow):
             num_fmt_group.addAction(act)
             num_fmt_menu.addAction(act)
 
+        # Dynamic language menu (auto-populated from locales/*.json)
+        self.language_menu = view_menu.addMenu(t("menu.language"))
+        self.language_action_group = QActionGroup(self)
+        self.language_action_group.setExclusive(True)
+        self.language_actions: dict[str, QAction] = {}
+        active_lang = get_language()
+        for lang_code, display_name in available_languages():
+            lang_action = QAction(display_name, self)
+            lang_action.setCheckable(True)
+            lang_action.setChecked(lang_code == active_lang)
+            lang_action.setData(lang_code)
+            lang_action.triggered.connect(
+                lambda _checked=False, code=lang_code: self.request_language_change(code)
+            )
+            self.language_action_group.addAction(lang_action)
+            self.language_menu.addAction(lang_action)
+            self.language_actions[lang_code] = lang_action
+
+        view_menu.addSeparator()
+        self.action_settings = QAction(t("menu.actions.settings"), self)
+        self.action_settings.setToolTip(t("menu.actions.settings_tooltip"))
+        self.action_settings.triggered.connect(self.open_settings_dialog)
+        view_menu.addAction(self.action_settings)
+
         # Toolbars (two permanently expanded rows so no buttons hide behind overflow '>>')
-        self.main_toolbar = QToolBar("Hauptwerkzeugleiste", self)
+        self.main_toolbar = QToolBar(t("toolbar.main"), self)
         self.main_toolbar.setMovable(False)
         self.main_toolbar.setFloatable(False)
         self.main_toolbar.addAction(self.action_open)
@@ -593,7 +757,13 @@ class MainWindow(QMainWindow):
         self.main_toolbar.addSeparator()
         self.main_toolbar.addAction(self.action_undo)
         self.main_toolbar.addAction(self.action_redo)
-        for hist_action in (self.action_undo, self.action_redo):
+        for hist_action in (
+            self.action_open,
+            self.action_save,
+            self.action_export,
+            self.action_undo,
+            self.action_redo,
+        ):
             btn = self.main_toolbar.widgetForAction(hist_action)
             if isinstance(btn, QToolButton):
                 btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -607,7 +777,7 @@ class MainWindow(QMainWindow):
 
         self.addToolBarBreak()
 
-        self.data_toolbar = QToolBar("Datenwerkzeugleiste", self)
+        self.data_toolbar = QToolBar(t("toolbar.data"), self)
         self.data_toolbar.setMovable(False)
         self.data_toolbar.setFloatable(False)
         self.data_toolbar.addAction(self.action_deduplicate)
@@ -618,33 +788,216 @@ class MainWindow(QMainWindow):
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
-        self.row_count_label = QLabel("Keine Datei geladen", self)
-        self.reset_filters_button = QPushButton("Alle Filter zurücksetzen", self)
+        self.row_count_label = QLabel(t("status.no_file"), self)
+        self.reset_filters_button = QPushButton(t("menu.actions.reset_filters"), self)
         self.reset_filters_button.clicked.connect(self.reset_all_filters)
         self.reset_filters_button.setVisible(False)
         self.selection_stats_label = QLabel("", self)
-        self.ram_label = QLabel("RAM: -- MB", self)
+        self.ram_label = QLabel(t("status.ram_initial"), self)
         sb.addWidget(self.row_count_label)
         sb.addWidget(self.reset_filters_button)
         sb.addPermanentWidget(self.selection_stats_label, 1)
         sb.addPermanentWidget(self.ram_label)
 
-    def _init_memory_mode_from_settings(self) -> None:
+    # ------------------------------------------------------------------
+    # Language Switch with Forced Restart (Phase 28)
+    # ------------------------------------------------------------------
+
+    def _sync_language_actions(self, lang_code: str) -> None:
+        for code, action in self.language_actions.items():
+            action.setChecked(code == lang_code)
+
+    def _confirm_discard_before_restart(self, target_lang: str) -> bool:
+        """Ask before discarding unsaved edits prior to restarting for a language change."""
+        if not self._confirm_unsaved_on_close or not self.is_dirty:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(t("dialogs.unsaved.title"))
+        box.setText(t("dialogs.unsaved.before_restart"))
+        btn_save = box.addButton(t("common.save"), QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = box.addButton(t("common.discard"), QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_save)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_discard:
+            return True
+        if clicked is btn_save:
+            started = self.save_current_file(
+                on_saved_callback=lambda: self._complete_language_restart(target_lang)
+            )
+            if not started:
+                self._sync_language_actions(get_language())
+            return False
+        _ = btn_cancel
+        self._sync_language_actions(get_language())
+        return False
+
+    def _build_relaunch_command(self) -> tuple[str, list[str]]:
+        """Build `(program, arguments)` to spawn a fresh instance of PolarsGrid."""
+        args: list[str] = []
+        if not getattr(sys, "frozen", False):
+            args.extend(["-m", "csv_editor.main"])
+        if self._current_file is not None and self._current_file.is_file():
+            args.append(str(self._current_file))
+        return sys.executable, args
+
+    def _relaunch_application(self) -> bool:
+        """Start a detached replacement process for the application."""
+        program, args = self._build_relaunch_command()
+        return bool(QProcess.startDetached(program, args))
+
+    def _complete_language_restart(self, target_lang: str) -> None:
+        """Persist `target_lang`, cleanly release lock/engine, relaunch, and close."""
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        settings.setValue(SETTINGS_LANGUAGE_KEY, target_lang)
+        settings.sync()
+
+        self._force_closing = True
+        self._ram_timer.stop()
+        self._stats_timer.stop()
+        if self._stats_cancel is not None:
+            self._stats_cancel.cancel()
+        if self._find_dialog is not None:
+            self._find_dialog.close()
+        for worker, _dialog in list(self._active_tasks):
+            worker.cancel_token.cancel()
+        QThreadPool.globalInstance().waitForDone(2000)
+        self._lock_manager.release()
+        self._engine.close()
+
+        self._relaunch_application()
+        self.close()
+        app = QApplication.instance()
+        if app is not None and "PYTEST_CURRENT_TEST" not in os.environ:
+            app.quit()
+
+    def request_language_change(self, lang_code: str) -> bool:
+        """Prompt for a forced restart to switch UI language; keeps old language on cancel."""
+        current_lang = get_language()
+        if lang_code == current_lang:
+            self._sync_language_actions(current_lang)
+            return False
+
+        lang_map = dict(available_languages())
+        if lang_code not in lang_map:
+            self._sync_language_actions(current_lang)
+            return False
+        display_name = lang_map[lang_code]
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(t("dialogs.language_restart.title"))
+        box.setText(t("dialogs.language_restart.message", language=display_name))
+        btn_restart = box.addButton(
+            t("dialogs.language_restart.restart_now"), QMessageBox.ButtonRole.AcceptRole
+        )
+        btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_restart)
+        box.exec()
+        if box.clickedButton() is not btn_restart:
+            _ = btn_cancel
+            self._sync_language_actions(current_lang)
+            return False
+
+        if not self._confirm_discard_before_restart(lang_code):
+            return False
+
+        self._complete_language_restart(lang_code)
+        return True
+
+    @property
+    def user_config(self) -> UserConfig:
+        """Return the active persistent `UserConfig` instance."""
+        return self._user_config
+
+    def _migrate_legacy_qsettings(self, cfg: UserConfig) -> bool:
+        """One-time migration of legacy `QSettings` entries into `UserConfig`."""
         settings = QSettings("CsvEditor", "CsvEditor")
-        saved_mode = str(settings.value("memory_mode", "auto"))
-        if saved_mode not in ("eco", "auto", "turbo"):
-            saved_mode = "auto"
-        raw_mb = settings.value("memory_custom_budget_mb", None)
-        custom_mb = int(raw_mb) if raw_mb is not None and str(raw_mb).isdigit() else None
-        self.apply_memory_mode(saved_mode, custom_budget_mb=custom_mb, persist=False)
+        migrated = False
+
+        if settings.contains("memory_mode"):
+            saved_mode = str(settings.value("memory_mode", "auto"))
+            if saved_mode in ("eco", "auto", "turbo"):
+                cfg.memory_mode = saved_mode  # type: ignore[assignment]
+                migrated = True
+
+        if settings.contains("memory_custom_budget_mb"):
+            raw_mb = settings.value("memory_custom_budget_mb", None)
+            if raw_mb is not None and str(raw_mb).isdigit():
+                cfg.memory_custom_budget_mb = int(str(raw_mb))
+                migrated = True
+
+        if settings.contains("number_display_format"):
+            saved_fmt = str(settings.value("number_display_format", "dot_only"))
+            if saved_fmt in ("international", "german", "dot_only", "comma_only"):
+                cfg.number_display_format = saved_fmt  # type: ignore[assignment]
+                migrated = True
+
+        return migrated
+
+    def _init_user_config(self) -> None:
+        target = (
+            self._config_path if self._config_path is not None else default_config_path()
+        )
+        if target.is_file():
+            cfg = load_user_config(target)
+        else:
+            cfg = UserConfig()
+            if self._migrate_legacy_qsettings(cfg):
+                save_user_config(cfg, path=self._config_path)
+        self._user_config = cfg
+        self.apply_memory_mode(
+            cfg.memory_mode,
+            custom_budget_mb=cfg.memory_custom_budget_mb,
+            persist=False,
+        )
+        self.apply_number_display_format(cfg.number_display_format, persist=False)
+
+    def _on_dialog_defaults_saved(self, cfg: object) -> None:
+        if isinstance(cfg, UserConfig):
+            self._user_config = cfg
+            self.statusBar().showMessage(t("status.settings_saved"), 4000)
+
+    def open_settings_dialog(self) -> None:
+        """Open the central 'Standard-Konfiguration' dialog and apply saved changes live."""
+        target = (
+            self._config_path if self._config_path is not None else default_config_path()
+        )
+        current = load_user_config(target) if target.is_file() else self._user_config
+        dlg = SettingsDialog(
+            current_config=current,
+            config_path=target,
+            parent=self,
+        )
+        if dlg.exec() != SettingsDialog.DialogCode.Accepted:
+            return
+        self.apply_user_config(dlg.get_config(), persist=True)
+
+    def apply_user_config(self, cfg: UserConfig, persist: bool = True) -> None:
+        """Apply a `UserConfig` live to the window/engine and optionally persist it."""
+        self._user_config = cfg
+        self.apply_memory_mode(
+            cfg.memory_mode,
+            custom_budget_mb=cfg.memory_custom_budget_mb,
+            persist=persist,
+        )
+        self.apply_number_display_format(cfg.number_display_format, persist=persist)
+        if persist:
+            save_user_config(self._user_config, path=self._config_path)
+            self.statusBar().showMessage(t("status.settings_saved"), 4000)
+
+    def _init_memory_mode_from_settings(self) -> None:
+        self._init_user_config()
 
     def configure_turbo_memory_mode(self) -> None:
         cur = self._engine.get_memory_status()
         default_mb = max(512, int(cur.cache_budget_bytes // (1024 * 1024)))
         budget_mb, ok = QInputDialog.getInt(
             self,
-            "Turbo-Speichermodus (Workstation / AWS)",
-            "Cache-Budget in MB (z. B. 4096 für 16 GB RAM, 12288 für 32 GB RAM):",
+            t("dialogs.turbo_memory.title"),
+            t("dialogs.turbo_memory.label"),
             default_mb,
             256,
             65_536,
@@ -672,10 +1025,15 @@ class MainWindow(QMainWindow):
         # Dynamically scale PageCache (64 pages when >= 2 GB budget, else 8 pages)
         page_cap = 64 if (status.mode != "eco" and status.cache_budget_bytes >= 2 * 1024**3) else 8
         self._model.set_max_cached_pages(page_cap)
+        self._user_config.memory_mode = status.mode
+        self._user_config.memory_custom_budget_mb = (
+            custom_budget_mb if status.mode == "turbo" else None
+        )
         if persist:
+            save_user_config(self._user_config, path=self._config_path)
             settings = QSettings("CsvEditor", "CsvEditor")
             settings.setValue("memory_mode", status.mode)
-            if custom_budget_mb is not None:
+            if custom_budget_mb is not None and status.mode == "turbo":
                 settings.setValue("memory_custom_budget_mb", custom_budget_mb)
             else:
                 settings.remove("memory_custom_budget_mb")
@@ -687,11 +1045,7 @@ class MainWindow(QMainWindow):
         return self._model.number_display_format
 
     def _init_number_display_format_from_settings(self) -> None:
-        settings = QSettings("CsvEditor", "CsvEditor")
-        saved_fmt = str(settings.value("number_display_format", "dot_only"))
-        if saved_fmt not in ("international", "german", "dot_only", "comma_only"):
-            saved_fmt = "dot_only"
-        self.apply_number_display_format(saved_fmt, persist=False)
+        self.apply_number_display_format(self._user_config.number_display_format, persist=False)
 
     def _sync_number_display_format_actions(self, fmt: NumberDisplayFormat) -> None:
         self.action_num_fmt_international.setChecked(fmt == "international")
@@ -704,10 +1058,12 @@ class MainWindow(QMainWindow):
         fmt: NumberDisplayFormat,
         persist: bool = True,
     ) -> None:
-        """Apply global numeric display formatting immediately and persist in QSettings."""
+        """Apply global numeric display formatting immediately and persist in config & QSettings."""
         self._model.set_number_display_format(fmt)
         self._sync_number_display_format_actions(fmt)
+        self._user_config.number_display_format = fmt
         if persist:
+            save_user_config(self._user_config, path=self._config_path)
             settings = QSettings("CsvEditor", "CsvEditor")
             settings.setValue("number_display_format", fmt)
 
@@ -725,7 +1081,13 @@ class MainWindow(QMainWindow):
         budget_mb = st.cache_budget_bytes / (1024 * 1024)
         mode_tag = {"eco": "Eco", "auto": "Auto", "turbo": "Turbo"}[st.mode]
         self.ram_label.setText(
-            f"RAM: {rss_mb:,.0f} MB | Cache: {used_mb:,.0f} / {budget_mb:,.0f} MB [{mode_tag}]"
+            t(
+                "status.ram_telemetry",
+                rss=rss_mb,
+                used=used_mb,
+                budget=budget_mb,
+                mode=mode_tag,
+            )
         )
 
     def _update_ui_state(self) -> None:
@@ -743,10 +1105,14 @@ class MainWindow(QMainWindow):
         undo_desc = self._engine.undo_description if can_undo else None
         redo_desc = self._engine.redo_description if can_redo else None
         self.action_undo.setToolTip(
-            f"Rückgängig: {undo_desc} (Strg+Z)" if undo_desc else "Rückgängig (Strg+Z)"
+            t("menu.actions.undo_tooltip_desc", desc=undo_desc)
+            if undo_desc
+            else t("menu.actions.undo_tooltip")
         )
         self.action_redo.setToolTip(
-            f"Wiederholen: {redo_desc} (Strg+Y)" if redo_desc else "Wiederholen (Strg+Y)"
+            t("menu.actions.redo_tooltip_desc", desc=redo_desc)
+            if redo_desc
+            else t("menu.actions.redo_tooltip")
         )
         self.action_find.setEnabled(has_doc)
         self.action_replace.setEnabled(has_doc)
@@ -766,28 +1132,65 @@ class MainWindow(QMainWindow):
         self.reset_filters_button.setVisible(has_filters)
 
         if snap is None:
-            self.row_count_label.setText("Keine Datei geladen")
+            self.row_count_label.setText(t("status.no_file"))
+            self.row_count_label.setToolTip("")
             self.selection_stats_label.setText("")
-            self.setWindowTitle("CSV Editor (10M+ Zeilen)")
+            self.setWindowTitle(t("window.title_empty"))
         else:
             if self._doc_open_mode == "working_copy":
-                src_name = self._working_copy_source_name or "Unbenannt"
-                file_part = f"Arbeitskopie ({src_name})"
+                src_name = self._working_copy_source_name or t("common.untitled")
+                file_part = t("window.working_copy_title", source=src_name)
             else:
-                file_part = self._current_file.name if self._current_file else "Unbenannt"
+                file_part = (
+                    self._current_file.name if self._current_file else t("common.untitled_csv")
+                )
                 if self._doc_open_mode == "read_only":
-                    file_part = f"{file_part} [Schreibgeschützt]"
+                    file_part = f"{file_part}{t('window.read_only_suffix')}"
             dirty_prefix = "*" if self.is_dirty else ""
-            self.setWindowTitle(f"{dirty_prefix}{file_part} — CSV Editor")
+            self.setWindowTitle(
+                t("window.title_document", dirty=dirty_prefix, file=file_part)
+            )
             if has_filters:
+                regex_filters = [
+                    f for f in snap.active_filters if f.op in ("regex", "not_regex")
+                ]
+                if len(regex_filters) > 1:
+                    filter_tag = t("status.filter_tag_regex_multi", count=len(regex_filters))
+                elif regex_filters:
+                    filter_tag = t("status.filter_tag_regex")
+                else:
+                    filter_tag = t("status.filter_tag")
                 self.row_count_label.setText(
-                    f"Zeilen: {snap.visible_rows:,} von {snap.total_rows:,} (gefiltert) "
-                    f"| Spalten: {len(snap.columns)}"
+                    t(
+                        "status.rows_filtered_cols",
+                        visible=snap.visible_rows,
+                        total=snap.total_rows,
+                        tag=filter_tag,
+                        cols=len(snap.columns),
+                    )
+                )
+                col_names = {c.col_id: c.name for c in snap.columns}
+                tip_lines: list[str] = []
+                for f in snap.active_filters:
+                    cname = col_names.get(f.col_id, f.col_id)
+                    if f.op == "regex":
+                        tip_lines.append(
+                            t("status.active_filter_regex", col=cname, pattern=f.value)
+                        )
+                    elif f.op == "not_regex":
+                        tip_lines.append(
+                            t("status.active_filter_not_regex", col=cname, pattern=f.value)
+                        )
+                    else:
+                        tip_lines.append(t("status.active_filter_other", col=cname, op=f.op))
+                self.row_count_label.setToolTip(
+                    t("status.active_filters_header", lines="\n".join(tip_lines))
                 )
             else:
                 self.row_count_label.setText(
-                    f"Zeilen: {snap.total_rows:,} | Spalten: {len(snap.columns)}"
+                    t("status.rows_cols", total=snap.total_rows, cols=len(snap.columns))
                 )
+                self.row_count_label.setToolTip("")
 
     def _run_background_task(
         self,
@@ -823,7 +1226,7 @@ class MainWindow(QMainWindow):
 
         def _handle_cancelled() -> None:
             _cleanup()
-            self.statusBar().showMessage("Operation abgebrochen.", 4000)
+            self.statusBar().showMessage(t("status.operation_cancelled"), 4000)
             if on_cancelled is not None:
                 on_cancelled()
 
@@ -831,7 +1234,11 @@ class MainWindow(QMainWindow):
             _cleanup()
             if on_failed is not None:
                 on_failed(error_msg)
-            QMessageBox.critical(self, "Fehler", f"Operation fehlgeschlagen:\n{error_msg}")
+            QMessageBox.critical(
+                self,
+                t("common.error"),
+                t("status.operation_failed", error=error_msg),
+            )
 
         worker.signals.progress.connect(
             dialog.update_progress, Qt.ConnectionType.QueuedConnection
@@ -843,12 +1250,82 @@ class MainWindow(QMainWindow):
         dialog.show()
         QThreadPool.globalInstance().start(worker)
 
+    def _confirm_discard_before_new(
+        self,
+        columns: list[str] | None = None,
+        initial_rows: int = 0,
+    ) -> bool:
+        """Ask before discarding unsaved edits when creating a fresh empty CSV."""
+        if not self._confirm_unsaved_on_close or not self.is_dirty:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(t("dialogs.unsaved.title"))
+        box.setText(t("dialogs.unsaved.before_new"))
+        btn_save = box.addButton(t("common.save"), QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = box.addButton(t("common.discard"), QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_save)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_discard:
+            return True
+        if clicked is btn_save:
+            self.save_current_file(
+                on_saved_callback=lambda: self._create_new_document_without_prompt(
+                    columns=columns,
+                    initial_rows=initial_rows,
+                )
+            )
+            return False
+        _ = btn_cancel
+        return False
+
+    def _create_new_document_without_prompt(
+        self,
+        columns: list[str] | None = None,
+        initial_rows: int = 0,
+    ) -> TableSnapshot:
+        """Reset document state, release any active lockfile, and open a fresh empty CSV."""
+        if self._stats_cancel is not None:
+            self._stats_cancel.cancel()
+        self._lock_manager.release()
+        snapshot = self._engine.new_document(columns=columns, initial_rows=initial_rows)
+        self._current_file = None
+        self._doc_open_mode = "normal"
+        self._working_copy_source_name = None
+        self._file_fingerprint = None
+        self._active_export_template = None
+        self._clean_snapshot = snapshot
+        self._table_view.unfreeze_columns()
+        self._table_view.show_all_columns()
+        self._model.set_phantom_enabled(True)
+        self._model.set_snapshot(snapshot)
+        if self._model.rowCount() > 0 and self._model.columnCount() > 0:
+            a1 = self._model.index(0, 0)
+            self._table_view.setCurrentIndex(a1)
+            self._on_current_cell_changed(0, 0)
+        self._update_ui_state()
+        self.statusBar().showMessage(t("status.new_csv_created"), 4000)
+        return snapshot
+
+    def new_document(
+        self,
+        columns: list[str] | None = None,
+        initial_rows: int = 0,
+    ) -> bool:
+        """Create a fresh writable empty CSV document (File -> Neue CSV / Ctrl+N)."""
+        if not self._confirm_discard_before_new(columns=columns, initial_rows=initial_rows):
+            return False
+        self._create_new_document_without_prompt(columns=columns, initial_rows=initial_rows)
+        return True
+
     def open_file_dialog(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
             self,
-            "CSV-Datei öffnen",
+            t("dialogs.open_file.title"),
             str(self._current_file.parent) if self._current_file else str(Path.home()),
-            "CSV-Dateien (*.csv *.tsv *.txt);;Alle Dateien (*)",
+            t("common.file_filters.csv_open"),
         )
         if filename:
             self.open_csv_with_wizard(Path(filename))
@@ -859,14 +1336,11 @@ class MainWindow(QMainWindow):
             return True
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Ungespeicherte Änderungen")
-        box.setText(
-            "Das aktuelle Dokument enthält ungespeicherte Änderungen.\n"
-            "Möchten Sie vor dem Öffnen der neuen Datei speichern?"
-        )
-        btn_save = box.addButton("Speichern", QMessageBox.ButtonRole.AcceptRole)
-        btn_discard = box.addButton("Verwerfen", QMessageBox.ButtonRole.DestructiveRole)
-        btn_cancel = box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+        box.setWindowTitle(t("dialogs.unsaved.title"))
+        box.setText(t("dialogs.unsaved.before_open"))
+        btn_save = box.addButton(t("common.save"), QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = box.addButton(t("common.discard"), QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(btn_save)
         box.exec()
         clicked = box.clickedButton()
@@ -911,31 +1385,40 @@ class MainWindow(QMainWindow):
             return "normal"
         if res.read_only_dir:
             self.statusBar().showMessage(
-                f"Ordner ist schreibgeschützt — '{file_path.name}' wird schreibgeschützt geöffnet.",
+                t("status.readonly_dir_notice", name=file_path.name),
                 6000,
             )
             return "read_only"
 
         info = res.conflict
-        owner = info.owner_user if info is not None else "unbekannt"
-        host = info.hostname if info is not None else "unbekannt"
-        pid_part = f", PID {info.pid}" if info is not None and info.pid > 0 else ""
+        owner = info.owner_user if info is not None else t("common.unknown")
+        host = info.hostname if info is not None else t("common.unknown")
+        pid_part = (
+            t("dialogs.lock.pid_part", pid=info.pid) if info is not None and info.pid > 0 else ""
+        )
         since_part = ""
         if info is not None and info.acquired_at:
             hhmm = info.acquired_at.split("T")[-1][:5]
-            since_part = f", seit {hhmm}"
+            since_part = t("dialogs.lock.since_part", time=hhmm)
 
+        details = f"{pid_part.lstrip(', ')}{since_part}"
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Datei bereits geöffnet")
+        box.setWindowTitle(t("dialogs.lock.already_open_title"))
         box.setText(
-            f"Die Datei ‚{file_path.name}‘ wird bereits von {owner} auf {host} "
-            f"({pid_part.lstrip(', ')}{since_part}) bearbeitet.\n\n"
-            "Wie möchten Sie fortfahren?"
+            t(
+                "dialogs.lock.already_open_msg",
+                name=file_path.name,
+                owner=owner,
+                host=host,
+                details=details,
+            )
         )
-        btn_ro = box.addButton("Schreibgeschützt öffnen", QMessageBox.ButtonRole.AcceptRole)
-        btn_copy = box.addButton("Arbeitskopie öffnen", QMessageBox.ButtonRole.ActionRole)
-        btn_cancel = box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+        btn_ro = box.addButton(t("dialogs.lock.open_read_only"), QMessageBox.ButtonRole.AcceptRole)
+        btn_copy = box.addButton(
+            t("dialogs.lock.open_working_copy"), QMessageBox.ButtonRole.ActionRole
+        )
+        btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(btn_ro)
         box.exec()
         clicked = box.clickedButton()
@@ -968,7 +1451,14 @@ class MainWindow(QMainWindow):
         if resolved_mode is None:
             self._restore_previous_lock_state(*prev_lock)
             return
-        wizard = ImportWizardDialog(self._engine, path, parent=self)
+        wizard = ImportWizardDialog(
+            self._engine,
+            path,
+            parent=self,
+            user_config=self._user_config,
+            config_path=self._config_path,
+        )
+        wizard.defaults_saved.connect(self._on_dialog_defaults_saved)
         if wizard.exec() != ImportWizardDialog.DialogCode.Accepted:
             self._restore_previous_lock_state(*prev_lock)
             return
@@ -1028,18 +1518,23 @@ class MainWindow(QMainWindow):
             self._model.set_snapshot(snapshot)
             self._update_ui_state()
             mode_hint = (
-                " [Schreibgeschützt]"
+                t("window.read_only_suffix")
                 if resolved_mode == "read_only"
-                else (" [Arbeitskopie]" if resolved_mode == "working_copy" else "")
+                else (t("window.working_copy_suffix") if resolved_mode == "working_copy" else "")
             )
             self.statusBar().showMessage(
-                f"Geladen: {file_path.name}{mode_hint} ({snapshot.total_rows:,} Zeilen)",
+                t(
+                    "status.loaded",
+                    name=file_path.name,
+                    mode_hint=mode_hint,
+                    rows=snapshot.total_rows,
+                ),
                 5000,
             )
 
         self._run_background_task(
-            title="CSV importieren",
-            initial_message=f"Importiere {file_path.name}...",
+            title=t("tasks.import_title"),
+            initial_message=t("tasks.import_init", name=file_path.name),
             fn=lambda cancel, progress: self._engine.load_csv(
                 cfg, cancel=cancel, progress=progress
             ),
@@ -1067,16 +1562,15 @@ class MainWindow(QMainWindow):
         if has_external_modification(self._current_file, self._file_fingerprint):
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Datei extern geändert")
-            box.setText(
-                f"Die Datei ‚{self._current_file.name}‘ wurde seit dem Öffnen außerhalb "
-                "des Editors verändert.\nMöchten Sie sie trotzdem überschreiben?"
-            )
+            box.setWindowTitle(t("dialogs.lock.external_mod_title"))
+            box.setText(t("dialogs.lock.external_mod_msg", name=self._current_file.name))
             btn_overwrite = box.addButton(
-                "Trotzdem überschreiben", QMessageBox.ButtonRole.DestructiveRole
+                t("dialogs.lock.overwrite_anyway"), QMessageBox.ButtonRole.DestructiveRole
             )
-            btn_save_as = box.addButton("Speichern unter...", QMessageBox.ButtonRole.AcceptRole)
-            btn_cancel = box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+            btn_save_as = box.addButton(
+                t("dialogs.lock.save_as_dots"), QMessageBox.ButtonRole.AcceptRole
+            )
+            btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(btn_save_as)
             box.exec()
             clicked = box.clickedButton()
@@ -1093,17 +1587,22 @@ class MainWindow(QMainWindow):
         if snap.active_filters and snap.visible_rows < snap.total_rows:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Question)
-            box.setWindowTitle("Filter aktiv beim Speichern")
+            box.setWindowTitle(t("dialogs.lock.filter_save_title"))
             box.setText(
-                f"Es sind aktuell nur {snap.visible_rows:,} von {snap.total_rows:,} Zeilen "
-                f"sichtbar (Filter aktiv).\nWas soll in '{self._current_file.name}' "
-                "gespeichert werden?"
+                t(
+                    "dialogs.lock.filter_save_msg",
+                    visible=snap.visible_rows,
+                    total=snap.total_rows,
+                    name=self._current_file.name,
+                )
             )
-            btn_all = box.addButton("Alle Zeilen speichern", QMessageBox.ButtonRole.AcceptRole)
+            btn_all = box.addButton(
+                t("dialogs.lock.save_all_rows"), QMessageBox.ButtonRole.AcceptRole
+            )
             btn_vis = box.addButton(
-                "Nur gefilterte Zeilen speichern", QMessageBox.ButtonRole.ActionRole
+                t("dialogs.lock.save_filtered_only"), QMessageBox.ButtonRole.ActionRole
             )
-            btn_cancel = box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+            btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(btn_all)
             box.exec()
             clicked = box.clickedButton()
@@ -1122,10 +1621,7 @@ class MainWindow(QMainWindow):
                 include_header=tpl.include_header,
             )
         else:
-            cfg = CsvExportConfig(
-                path=self._current_file,
-                line_terminator=_detect_concrete_eol(self._current_file, "auto"),
-            )
+            cfg = self._user_config.to_export_config(self._current_file)
 
         self.export_csv_config(
             cfg,
@@ -1147,14 +1643,17 @@ class MainWindow(QMainWindow):
         default_path = (
             self._current_file.with_name(f"{self._current_file.stem}_export.csv")
             if self._current_file is not None
-            else Path.home() / "export.csv"
+            else Path.home() / t("common.untitled_csv")
         )
         dialog = ExportDialog(
             default_path=default_path,
             has_active_filters=bool(snap.active_filters),
             parent=self,
             initial_config=self._active_export_template,
+            user_config=self._user_config,
+            config_path=self._config_path,
         )
+        dialog.defaults_saved.connect(self._on_dialog_defaults_saved)
         if dialog.exec() != ExportDialog.DialogCode.Accepted:
             return False
 
@@ -1179,19 +1678,23 @@ class MainWindow(QMainWindow):
         target_path = Path(cfg.path)
         foreign = self._lock_manager.check_foreign_lock(target_path)
         if foreign is not None:
-            pid_part = f", PID {foreign.pid}" if foreign.pid > 0 else ""
+            pid_part = t("dialogs.lock.pid_part", pid=foreign.pid) if foreign.pid > 0 else ""
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Zieldatei gesperrt")
+            box.setWindowTitle(t("dialogs.lock.target_locked_title"))
             box.setText(
-                f"Die Datei ‚{target_path.name}‘ wird aktuell von {foreign.owner_user} "
-                f"auf {foreign.hostname}{pid_part} bearbeitet.\n\n"
-                "Möchten Sie sie trotzdem überschreiben?"
+                t(
+                    "dialogs.lock.target_locked_msg",
+                    name=target_path.name,
+                    owner=foreign.owner_user,
+                    host=foreign.hostname,
+                    pid_part=pid_part,
+                )
             )
             btn_overwrite = box.addButton(
-                "Trotzdem überschreiben", QMessageBox.ButtonRole.DestructiveRole
+                t("dialogs.lock.overwrite_anyway"), QMessageBox.ButtonRole.DestructiveRole
             )
-            btn_cancel = box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+            btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(btn_cancel)
             box.exec()
             if box.clickedButton() is not btn_overwrite:
@@ -1225,7 +1728,7 @@ class MainWindow(QMainWindow):
             self._model.set_phantom_enabled(self._doc_open_mode != "read_only")
             self._update_ui_state()
             self.statusBar().showMessage(
-                f"Gespeichert unter {self._current_file.name}", 5000
+                t("status.saved_as", name=self._current_file.name), 5000
             )
             if on_saved_callback is not None:
                 on_saved_callback()
@@ -1234,8 +1737,8 @@ class MainWindow(QMainWindow):
                 self.close()
 
         self._run_background_task(
-            title="CSV speichern",
-            initial_message=f"Speichere nach {Path(cfg.path).name}...",
+            title=t("tasks.save_title"),
+            initial_message=t("tasks.save_init", name=Path(cfg.path).name),
             fn=lambda cancel, progress: self._engine.export_csv(
                 cfg, only_visible=only_visible, cancel=cancel, progress=progress
             ),
@@ -1250,15 +1753,17 @@ class MainWindow(QMainWindow):
         self,
         filters: list[FilterCondition],
         sorts: list[SortSpec],
-        title: str = "Filter & Sortierung",
+        title: str | None = None,
     ) -> None:
+        effective_title = title if title is not None else t("tasks.filter_sort_title")
+
         def _on_done(new_snap: TableSnapshot) -> None:
             self._model.apply_snapshot(new_snap)
             self._update_ui_state()
 
         self._run_background_task(
-            title=title,
-            initial_message="Berechne Ansicht...",
+            title=effective_title,
+            initial_message=t("tasks.filter_sort_init"),
             fn=lambda cancel, progress: self._engine.apply_filters_and_sort(
                 filters, sorts, cancel=cancel, progress=progress
             ),
@@ -1294,12 +1799,12 @@ class MainWindow(QMainWindow):
             self._apply_filters_and_sort_async(
                 merged_filters,
                 list(cur_snap.active_sorts),
-                title=f"Autofilter: {col.name}",
+                title=t("tasks.autofilter_title", col=col.name),
             )
 
         self._run_background_task(
-            title=f"Autofilter: {col.name}",
-            initial_message=f"Lese eindeutige Werte für '{col.name}'...",
+            title=t("tasks.autofilter_title", col=col.name),
+            initial_message=t("tasks.autofilter_init", col=col.name),
             fn=lambda cancel, progress: self._engine.distinct_column_sample(
                 col.col_id, limit=1_000, cancel=cancel, progress=progress
             ),
@@ -1313,7 +1818,7 @@ class MainWindow(QMainWindow):
         self._apply_filters_and_sort_async(
             [],
             list(snap.active_sorts),
-            title="Filter zurücksetzen",
+            title=t("tasks.reset_filters_title"),
         )
 
     def toggle_column_sort(self, col_idx: int) -> None:
@@ -1332,7 +1837,7 @@ class MainWindow(QMainWindow):
         self._apply_filters_and_sort_async(
             list(snap.active_filters),
             new_sorts,
-            title=f"Sortiere nach {col.name}",
+            title=t("tasks.sort_by_col_title", col=col.name),
         )
 
     def sort_by_column(self, col_idx: int, descending: bool) -> None:
@@ -1343,12 +1848,12 @@ class MainWindow(QMainWindow):
         self._apply_filters_and_sort_async(
             list(snap.active_filters),
             [SortSpec(col_id=col.col_id, descending=descending)],
-            title=f"Sortiere nach {col.name}",
+            title=t("tasks.sort_by_col_title", col=col.name),
         )
 
     def open_sort_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None:
+        if snap is None or not snap.columns:
             return
         dialog = SortDialog(
             columns=snap.columns,
@@ -1361,7 +1866,7 @@ class MainWindow(QMainWindow):
         self._apply_filters_and_sort_async(
             list(snap.active_filters),
             new_sorts,
-            title="Mehrspaltig sortieren",
+            title=t("tasks.multi_sort_title"),
         )
 
     def _ensure_find_dialog(self) -> FindReplaceDialog:
@@ -1379,22 +1884,32 @@ class MainWindow(QMainWindow):
             return
         spec, ok = QInputDialog.getText(
             self,
-            "Gehe zu Zeile / Zelle",
-            "Zeilennummer (z. B. 500000) oder Zellbezug (z. B. C500):",
+            t("dialogs.goto.title"),
+            t("dialogs.goto.label"),
         )
         if not ok or not spec.strip():
             return
         if not self._table_view.goto_cell_or_row(spec):
             QMessageBox.information(
                 self,
-                "Gehe zu Zeile / Zelle",
-                f"Ungültige Eingabe: {spec!r}\nBeispiele: 500000, C500, AA10, B",
+                t("dialogs.goto.title"),
+                t("dialogs.goto.invalid_msg", spec=spec),
             )
+
+    def _preset_selection_only(self, dlg: FindReplaceDialog) -> None:
+        """Pre-check "Nur Auswahl" when more than one real data cell is selected."""
+        cells = 0
+        for sl, cids in self._table_view.get_selection_blocks():
+            cells += (sl.stop - sl.start) * len(cids)
+            if cells > 1:
+                break
+        dlg.set_selection_only(cells > 1)
 
     def open_find_dialog(self) -> None:
         if self._model.snapshot is None:
             return
         dlg = self._ensure_find_dialog()
+        self._preset_selection_only(dlg)
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -1404,6 +1919,7 @@ class MainWindow(QMainWindow):
         if self._model.snapshot is None:
             return
         dlg = self._ensure_find_dialog()
+        self._preset_selection_only(dlg)
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -1434,6 +1950,12 @@ class MainWindow(QMainWindow):
             start_row, start_col = 0, 0
 
         col_list = list(col_ids) if isinstance(col_ids, list) else None
+        sel_blocks: list[tuple[slice, list[str]]] | None = None
+        if self._find_dialog is not None and self._find_dialog.is_selection_only():
+            sel_blocks = self._table_view.get_selection_blocks()
+            if not sel_blocks:
+                self._find_dialog.set_status(t("dialogs.find_replace.no_valid_selection"))
+                return
 
         def _apply_hit(hit: tuple[int, str] | None) -> None:
             cur_snap = self._model.snapshot
@@ -1441,7 +1963,7 @@ class MainWindow(QMainWindow):
                 return
             if hit is None:
                 if self._find_dialog is not None:
-                    self._find_dialog.set_status("Keine Fundstelle gefunden.")
+                    self._find_dialog.set_status(t("dialogs.find_replace.not_found"))
                 return
             hit_row, hit_col_id = hit
             col_idx = next(
@@ -1449,17 +1971,24 @@ class MainWindow(QMainWindow):
                 0,
             )
             target_index = self._model.index(hit_row, col_idx)
-            self._table_view.setCurrentIndex(target_index)
+            sel_model = self._table_view.selectionModel()
+            if sel_blocks is not None and sel_model is not None:
+                # Keep the range selection while moving the focus cursor.
+                sel_model.setCurrentIndex(
+                    target_index, QItemSelectionModel.SelectionFlag.NoUpdate
+                )
+            else:
+                self._table_view.setCurrentIndex(target_index)
             self._table_view.scrollTo(target_index)
             if self._find_dialog is not None:
                 self._find_dialog.set_status(
-                    f"Gefunden in Zeile {hit_row + 1}, Spalte {col_idx + 1}."
+                    t("dialogs.find_replace.found_at", row=hit_row + 1, col=col_idx + 1)
                 )
 
         if snap.visible_rows >= 50_000:
             self._run_background_task(
-                title="Suchen",
-                initial_message=f"Suche nach '{query}'...",
+                title=t("tasks.find_title"),
+                initial_message=t("tasks.find_init", query=query),
                 fn=lambda cancel, _prog: self._engine.find_next(
                     query=query,
                     start_row=start_row,
@@ -1468,6 +1997,7 @@ class MainWindow(QMainWindow):
                     regex=regex,
                     case_sensitive=case_sensitive,
                     cancel=cancel,
+                    selection_blocks=sel_blocks,
                 ),
                 on_finished=_apply_hit,
             )
@@ -1481,10 +2011,13 @@ class MainWindow(QMainWindow):
                 col_ids=col_list,
                 regex=regex,
                 case_sensitive=case_sensitive,
+                selection_blocks=sel_blocks,
             )
         except Exception as exc:  # noqa: BLE001
             if self._find_dialog is not None:
-                self._find_dialog.set_status(f"Ungültige Suche: {exc}")
+                self._find_dialog.set_status(
+                    t("dialogs.find_replace.invalid_search", error=exc)
+                )
             return
 
         _apply_hit(hit)
@@ -1500,20 +2033,29 @@ class MainWindow(QMainWindow):
         if self._model.snapshot is None:
             return
         col_list = list(col_ids) if isinstance(col_ids, list) else None
+        sel_blocks: list[tuple[slice, list[str]]] | None = None
+        if self._find_dialog is not None and self._find_dialog.is_selection_only():
+            if self.is_read_only:
+                self._find_dialog.set_status(t("dialogs.find_replace.read_only_replace"))
+                return
+            sel_blocks = self._table_view.get_selection_blocks()
+            if not sel_blocks:
+                self._find_dialog.set_status(t("dialogs.find_replace.no_valid_selection"))
+                return
 
         def _on_done(result: tuple[TableSnapshot, int]) -> None:
             new_snap, count = result
             if count > 0:
                 self._model.apply_snapshot(new_snap)
                 self._update_ui_state()
-            msg = f"{count:,} Vorkommen ersetzt."
+            msg = t("status.occurrences_replaced", count=count)
             if self._find_dialog is not None:
                 self._find_dialog.set_status(msg)
             self.statusBar().showMessage(msg, 5000)
 
         self._run_background_task(
-            title="Alle ersetzen",
-            initial_message=f"Ersetze '{query}'...",
+            title=t("tasks.replace_all_title"),
+            initial_message=t("tasks.replace_all_init", query=query),
             fn=lambda cancel, progress: self._engine.replace_all(
                 query=query,
                 replacement=replacement,
@@ -1522,6 +2064,7 @@ class MainWindow(QMainWindow):
                 case_sensitive=case_sensitive,
                 cancel=cancel,
                 progress=progress,
+                selection_blocks=sel_blocks,
             ),
             on_finished=_on_done,
         )
@@ -1556,7 +2099,7 @@ class MainWindow(QMainWindow):
         )
         est_cells = est_rows * len(col_ids)
         if est_cells >= 100_000:
-            self.selection_stats_label.setText("Berechne Statistik (0 %)...")
+            self.selection_stats_label.setText(t("status.computing_stats", pct=0))
 
         worker = TaskWorker(
             fn=lambda tok, prog: self._engine.compute_selection_stats(
@@ -1573,7 +2116,7 @@ class MainWindow(QMainWindow):
             if gen != self._stats_generation:
                 return
             if est_cells >= 100_000:
-                self.selection_stats_label.setText(msg or f"Berechne Statistik ({pct} %)...")
+                self.selection_stats_label.setText(msg or t("status.computing_stats", pct=pct))
 
         def _on_stats(stats: object) -> None:
             _cleanup()
@@ -1599,17 +2142,17 @@ class MainWindow(QMainWindow):
     def _format_selection_stats(cls, stats: SelectionStats) -> str:
         if stats.cell_count <= 0:
             return ""
-        parts = [f"Anzahl: {stats.non_empty_count:,}"]
+        parts = [t("status.stats_count", count=stats.non_empty_count)]
         if stats.numeric_count > 0:
-            parts.append(f"Numerisch: {stats.numeric_count:,}")
+            parts.append(t("status.stats_numeric", count=stats.numeric_count))
             if stats.sum_val is not None:
-                parts.append(f"Summe: {cls._format_number(stats.sum_val)}")
+                parts.append(t("status.stats_sum", val=cls._format_number(stats.sum_val)))
             if stats.avg_val is not None:
-                parts.append(f"Mittelwert: {cls._format_number(stats.avg_val)}")
+                parts.append(t("status.stats_avg", val=cls._format_number(stats.avg_val)))
             if stats.min_val is not None:
-                parts.append(f"Min: {cls._format_number(stats.min_val)}")
+                parts.append(t("status.stats_min", val=cls._format_number(stats.min_val)))
             if stats.max_val is not None:
-                parts.append(f"Max: {cls._format_number(stats.max_val)}")
+                parts.append(t("status.stats_max", val=cls._format_number(stats.max_val)))
         return " | ".join(parts)
 
     # ------------------------------------------------------------------
@@ -1621,20 +2164,20 @@ class MainWindow(QMainWindow):
         if snap is None or not snap.active_filters or self.is_read_only:
             return
         title = (
-            "Nur gefilterte Zeilen behalten"
+            t("tasks.keep_filtered_title")
             if keep_instead_of_delete
-            else "Gefilterte Zeilen löschen"
+            else t("tasks.delete_filtered_title")
         )
 
         def _on_done(new_snap: TableSnapshot) -> None:
             removed = snap.total_rows - new_snap.total_rows
             self._model.apply_snapshot(new_snap)
             self._update_ui_state()
-            self.statusBar().showMessage(f"{removed:,} Zeile(n) gelöscht.", 5000)
+            self.statusBar().showMessage(t("status.rows_deleted", count=removed), 5000)
 
         self._run_background_task(
             title=title,
-            initial_message="Aktualisiere Zeilenindex...",
+            initial_message=t("tasks.update_row_index_init"),
             fn=lambda cancel, progress: self._engine.delete_filtered_rows(
                 keep_instead_of_delete=keep_instead_of_delete,
                 cancel=cancel,
@@ -1645,7 +2188,7 @@ class MainWindow(QMainWindow):
 
     def open_delete_every_nth_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None:
+        if snap is None or snap.total_rows <= 0:
             return
         dlg = DeleteEveryNthDialog(
             total_rows=snap.total_rows,
@@ -1661,11 +2204,11 @@ class MainWindow(QMainWindow):
             removed = snap.total_rows - new_snap.total_rows
             self._model.apply_snapshot(new_snap)
             self._update_ui_state()
-            self.statusBar().showMessage(f"{removed:,} Zeile(n) gelöscht.", 5000)
+            self.statusBar().showMessage(t("status.rows_deleted", count=removed), 5000)
 
         self._run_background_task(
-            title=f"Jede {n}. Zeile löschen",
-            initial_message=f"Lösche jede {n}. Zeile...",
+            title=t("tasks.delete_nth_title", n=n),
+            initial_message=t("tasks.delete_nth_init", n=n),
             fn=lambda cancel, progress: self._engine.delete_every_nth_row(
                 n=n,
                 offset=offset,
@@ -1678,7 +2221,7 @@ class MainWindow(QMainWindow):
 
     def open_deduplicate_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None:
+        if snap is None or not snap.columns:
             return
         dlg = DeduplicateDialog(columns=snap.columns, parent=self)
         if dlg.exec() != DeduplicateDialog.DialogCode.Accepted:
@@ -1692,11 +2235,11 @@ class MainWindow(QMainWindow):
             if removed > 0:
                 self._model.apply_snapshot(new_snap)
                 self._update_ui_state()
-            self.statusBar().showMessage(f"{removed:,} Duplikate entfernt.", 5000)
+            self.statusBar().showMessage(t("status.duplicates_removed", count=removed), 5000)
 
         self._run_background_task(
-            title="Duplikate entfernen",
-            initial_message="Prüfe auf Duplikate...",
+            title=t("tasks.dedup_title"),
+            initial_message=t("tasks.dedup_init"),
             fn=lambda cancel, progress: self._engine.deduplicate(
                 subset_col_ids=subset_ids,
                 keep=keep,
@@ -1708,7 +2251,7 @@ class MainWindow(QMainWindow):
 
     def open_text_transform_dialog(self) -> None:
         snap = self._model.snapshot
-        if snap is None:
+        if snap is None or not snap.columns:
             return
         dlg = TextTransformDialog(columns=snap.columns, parent=self)
         if dlg.exec() != TextTransformDialog.DialogCode.Accepted:
@@ -1721,12 +2264,12 @@ class MainWindow(QMainWindow):
             self._model.apply_snapshot(new_snap)
             self._update_ui_state()
             self.statusBar().showMessage(
-                f"Text-Transformation ({mode}) abgeschlossen.", 5000
+                t("status.text_transform_done", mode=mode), 5000
             )
 
         self._run_background_task(
-            title="Text umwandeln",
-            initial_message=f"Wende '{mode}' auf {len(col_ids)} Spalte(n) an...",
+            title=t("tasks.text_transform_title"),
+            initial_message=t("tasks.text_transform_init", mode=mode, count=len(col_ids)),
             fn=lambda cancel, progress: self._engine.transform_text(
                 col_ids=col_ids,
                 mode=mode,
@@ -1749,27 +2292,31 @@ class MainWindow(QMainWindow):
             columns=snap.columns,
             initial_col_idx=initial_col,
             parent=self,
+            user_config=self._user_config,
+            config_path=self._config_path,
         )
         if dlg.exec() != TextToColumnsDialog.DialogCode.Accepted:
             return
         col_id, delimiter, max_splits = dlg.get_params()
+        trim_whitespace = dlg.trim_whitespace()
         if not delimiter:
             return
 
         def _on_done(new_snap: TableSnapshot) -> None:
             self._model.apply_snapshot(new_snap)
             self._update_ui_state()
-            self.statusBar().showMessage("Spalte erfolgreich aufgeteilt.", 5000)
+            self.statusBar().showMessage(t("status.column_split_done"), 5000)
 
         self._run_background_task(
-            title="Text in Spalten",
-            initial_message="Teile Spalte auf...",
+            title=t("tasks.text_to_cols_title"),
+            initial_message=t("tasks.text_to_cols_init"),
             fn=lambda cancel, progress: self._engine.split_text_to_columns(
                 col_id=col_id,
                 delimiter=delimiter,
                 max_splits=max_splits,
                 cancel=cancel,
                 progress=progress,
+                trim_whitespace=trim_whitespace,
             ),
             on_finished=_on_done,
         )
@@ -1810,8 +2357,8 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(new_snap.description, 5000)
 
             self._run_background_task(
-                title="Encoding / Mojibake reparieren",
-                initial_message=f"Repariere {len(cfg.col_ids)} Spalte(n)...",
+                title=t("tasks.mojibake_title"),
+                initial_message=t("tasks.mojibake_init", count=len(cfg.col_ids)),
                 fn=lambda cancel, progress: self._engine.apply_mojibake_repair(
                     cfg,
                     progress_cb=progress,
@@ -1826,8 +2373,8 @@ class MainWindow(QMainWindow):
             else [c.col_id for c in snap.columns]
         )
         self._run_background_task(
-            title="Mojibake-Analyse",
-            initial_message="Sammle Nicht-ASCII-Stichprobe...",
+            title=t("tasks.mojibake_analyze_title"),
+            initial_message=t("tasks.mojibake_analyze_init"),
             fn=lambda cancel, _progress: self._engine.sample_non_ascii_values_multi(
                 sample_col_ids,
                 max_samples=200,
@@ -1883,8 +2430,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(new_snap.description, 5000)
 
         self._run_background_task(
-            title="Spaltentyp ändern",
-            initial_message=f"Konvertiere {len(cfg.col_ids)} Spalte(n)...",
+            title=t("tasks.column_type_title"),
+            initial_message=t("tasks.column_type_init", count=len(cfg.col_ids)),
             fn=lambda cancel, progress: self._engine.convert_column_type(
                 cfg,
                 progress_cb=progress,
@@ -1925,6 +2472,8 @@ class MainWindow(QMainWindow):
             columns=snap.columns,
             initial_col_ids=initial_col_ids,
             parent=self,
+            user_config=self._user_config,
+            config_path=self._config_path,
         )
         if dlg.exec() != DateFormatDialog.DialogCode.Accepted:
             return
@@ -1939,8 +2488,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(new_snap.description, 5000)
 
         self._run_background_task(
-            title="Datumsformat umstellen",
-            initial_message=f"Konvertiere {len(cfg.col_ids)} Spalte(n)...",
+            title=t("tasks.date_format_title"),
+            initial_message=t("tasks.date_format_init", count=len(cfg.col_ids)),
             fn=lambda cancel, progress: self._engine.convert_date_format(
                 cfg,
                 progress_cb=progress,
@@ -2007,11 +2556,13 @@ class MainWindow(QMainWindow):
         def _on_done(new_snap: TableSnapshot) -> None:
             self._model.apply_snapshot(new_snap)
             self._update_ui_state()
-            self.statusBar().showMessage(f"Spalte '{target_name}' berechnet.", 5000)
+            self.statusBar().showMessage(
+                t("status.column_calculated", name=target_name), 5000
+            )
 
         self._run_background_task(
-            title=f"Spalte berechnen: {target_name}",
-            initial_message=f"Berechne '{target_name}'...",
+            title=t("tasks.calc_col_title", name=target_name),
+            initial_message=t("tasks.calc_col_init", name=target_name),
             fn=lambda cancel, progress: self._engine.apply_expression_column(
                 target_col_name=target_name,
                 overwrite_col_id=overwrite_id,
@@ -2035,23 +2586,27 @@ class MainWindow(QMainWindow):
         """Pick a `.csvrecipe.json` template, input CSV, and output CSV and execute async."""
         tpl_name, _ = QFileDialog.getOpenFileName(
             self,
-            "1-Klick-Vorlage auswählen",
+            t("dialogs.run_template.pick_template"),
             str(Path.home()),
-            "CSV-Rezept-Vorlagen (*.csvrecipe.json *.json);;Alle Dateien (*.*)",
+            t("common.file_filters.recipe_open"),
         )
         if not tpl_name:
             return
         try:
             recipe = Recipe.load(Path(tpl_name))
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "Ungültige Vorlage", f"Fehler beim Laden:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("dialogs.run_template.invalid_title"),
+                t("dialogs.run_template.load_error", error=exc),
+            )
             return
 
         in_name, _ = QFileDialog.getOpenFileName(
             self,
-            f"Eingabe-CSV für '{recipe.name}' wählen",
+            t("dialogs.run_template.pick_input", name=recipe.name),
             str(self._current_file.parent) if self._current_file else str(Path.home()),
-            "CSV-Dateien (*.csv *.tsv *.txt);;Alle Dateien (*.*)",
+            t("common.file_filters.csv_open_star"),
         )
         if not in_name:
             return
@@ -2059,9 +2614,9 @@ class MainWindow(QMainWindow):
         default_out = in_path.with_name(f"{in_path.stem}_processed.csv")
         out_name, _ = QFileDialog.getSaveFileName(
             self,
-            "Ausgabe-CSV wählen",
+            t("dialogs.run_template.pick_output"),
             str(default_out),
-            "CSV-Dateien (*.csv);;Alle Dateien (*.*)",
+            t("common.file_filters.csv_save_simple"),
         )
         if not out_name:
             return
@@ -2076,16 +2631,16 @@ class MainWindow(QMainWindow):
         """Run a `Recipe` on `input_path` -> `output_path` in the background worker pool."""
 
         def _on_done(out_p: Path) -> None:
-            self.statusBar().showMessage(f"Vorlage abgeschlossen → {out_p.name}", 6000)
+            self.statusBar().showMessage(t("status.template_done", name=out_p.name), 6000)
             QMessageBox.information(
                 self,
-                "Vorlage abgeschlossen",
-                f"Rezept '{recipe.name}' erfolgreich ausgeführt.\n\nAusgabe:\n{out_p}",
+                t("dialogs.run_template.done_title"),
+                t("dialogs.run_template.done_msg", name=recipe.name, path=out_p),
             )
 
         self._run_background_task(
-            title=f"Vorlage ausführen: {recipe.name}",
-            initial_message=f"Verarbeite {input_path.name}...",
+            title=t("tasks.run_template_title", name=recipe.name),
+            initial_message=t("tasks.run_template_init", name=input_path.name),
             fn=lambda cancel, progress: RecipeRunner.run(
                 recipe=recipe,
                 input_path=input_path,
@@ -2127,8 +2682,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(
                 self,
-                "Ungültige Rezept-Datei",
-                f"Die Datei '{path.name}' konnte nicht als Rezept geladen werden:\n{exc}",
+                t("dialogs.run_template.invalid_recipe_title"),
+                t("dialogs.run_template.invalid_recipe_msg", name=path.name, error=exc),
             )
             return
         self.open_recipe_panel(recipe)
@@ -2155,14 +2710,13 @@ class MainWindow(QMainWindow):
         if self._confirm_unsaved_on_close and not self._force_closing and self.is_dirty:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Ungespeicherte Änderungen")
-            box.setText(
-                "Das aktuelle Dokument enthält ungespeicherte Änderungen.\n"
-                "Möchten Sie vor dem Beenden speichern?"
+            box.setWindowTitle(t("dialogs.unsaved.title"))
+            box.setText(t("dialogs.unsaved.before_close"))
+            btn_save = box.addButton(t("common.save"), QMessageBox.ButtonRole.AcceptRole)
+            btn_discard = box.addButton(
+                t("common.discard"), QMessageBox.ButtonRole.DestructiveRole
             )
-            btn_save = box.addButton("Speichern", QMessageBox.ButtonRole.AcceptRole)
-            btn_discard = box.addButton("Verwerfen", QMessageBox.ButtonRole.DestructiveRole)
-            btn_cancel = box.addButton("Abbrechen", QMessageBox.ButtonRole.RejectRole)
+            btn_cancel = box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
             box.setDefaultButton(btn_save)
             box.exec()
             clicked = box.clickedButton()
@@ -2221,23 +2775,55 @@ def install_exception_hook() -> None:
         if QApplication.instance() is not None:
             QMessageBox.critical(
                 None,
-                "Unerwarteter Fehler",
-                f"{exc_value}\n\nCrash-Log: {log_path}\n\n{tb_text[:1000]}",
+                t("dialogs.crash.title"),
+                t(
+                    "dialogs.crash.msg",
+                    error=exc_value,
+                    log_path=log_path,
+                    traceback=tb_text[:1000],
+                ),
             )
 
     sys.excepthook = _excepthook
 
 
+_QT_TRANSLATOR: QTranslator | None = None
+
+
+def install_qt_translator(app: QApplication, lang_code: str) -> QTranslator | None:
+    """Load Qt's `qtbase_<lang>` translator so native dialog buttons match `lang_code`."""
+    global _QT_TRANSLATOR
+    if _QT_TRANSLATOR is not None:
+        app.removeTranslator(_QT_TRANSLATOR)
+        _QT_TRANSLATOR = None
+
+    translator = QTranslator(app)
+    translations_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    loaded = translator.load(f"qtbase_{lang_code}", translations_path)
+    if not loaded:
+        loaded = translator.load(QLocale(lang_code), "qtbase", "_", translations_path)
+    if loaded:
+        app.installTranslator(translator)
+        _QT_TRANSLATOR = translator
+        return translator
+    return None
+
+
 def run_app(initial_file: Path | None = None) -> int:
-    """Create the QApplication, install exception hook, and launch `MainWindow`."""
+    """Create the QApplication, load saved language & Qt translator, and launch `MainWindow`."""
+    settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+    saved_lang = str(settings.value(SETTINGS_LANGUAGE_KEY, DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE)
+    set_language(saved_lang)
+
     app = QApplication.instance()
     created_app = False
     if app is None:
         app = QApplication(sys.argv)
-        app.setApplicationName("CSV Editor")
+        app.setApplicationName(t("window.app_name"))
         app.setStyle("Fusion")
         created_app = True
 
+    install_qt_translator(app, get_language())
     install_exception_hook()
 
     window = MainWindow()

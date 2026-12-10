@@ -28,15 +28,16 @@ from PySide6.QtWidgets import (
 
 from csv_editor.engine.csv_engine import CsvEngine
 from csv_editor.engine.mojibake import (
-    CHARSET_PRESET_LABELS,
     CHARSET_PRESETS,
     SUPPORTED_ENCODINGS,
     MojibakeCandidate,
     MojibakeRepairConfig,
     detect_mojibake_candidates,
+    get_charset_preset_labels,
     repair_value,
 )
 from csv_editor.engine.types import CancelToken, ColumnRef, excel_col_name
+from csv_editor.i18n import t
 from csv_editor.ui.workers import TaskWorker
 
 
@@ -64,7 +65,7 @@ class MojibakeRepairDialog(QDialog):
         self._sample_generation = 0
         self._ok_btn: QPushButton | None = None
 
-        self.setWindowTitle("Encoding / Mojibake reparieren (Anti-Mojibaker)")
+        self.setWindowTitle(t("dialogs.mojibake.title"))
         self.resize(860, 660)
 
         self._build_ui()
@@ -83,7 +84,7 @@ class MojibakeRepairDialog(QDialog):
         top_row = QHBoxLayout()
 
         # Left: target columns checklist
-        col_group = QGroupBox("Zu reparierende Spalte(n)", self)
+        col_group = QGroupBox(t("dialogs.mojibake.group_columns"), self)
         col_layout = QVBoxLayout(col_group)
         self.col_list = QListWidget(self)
         self.col_list.setMaximumHeight(140)
@@ -104,8 +105,8 @@ class MojibakeRepairDialog(QDialog):
         col_layout.addWidget(self.col_list)
 
         col_btn_row = QHBoxLayout()
-        btn_all = QPushButton("Alle", self)
-        btn_none = QPushButton("Keine", self)
+        btn_all = QPushButton(t("common.all"), self)
+        btn_none = QPushButton(t("common.none"), self)
         btn_all.clicked.connect(lambda: self._set_all_columns(True))
         btn_none.clicked.connect(lambda: self._set_all_columns(False))
         col_btn_row.addWidget(btn_all)
@@ -114,9 +115,9 @@ class MojibakeRepairDialog(QDialog):
         col_layout.addLayout(col_btn_row)
 
         preview_col_row = QHBoxLayout()
-        preview_col_row.addWidget(QLabel("Vorschau-Quelle:", self))
+        preview_col_row.addWidget(QLabel(t("dialogs.mojibake.preview_source"), self))
         self.preview_col_combo = QComboBox(self)
-        self.preview_col_combo.addItem("Alle angehakten Spalten (global)", "__all__")
+        self.preview_col_combo.addItem(t("dialogs.mojibake.preview_all_checked"), "__all__")
         for idx, col in enumerate(self._columns):
             self.preview_col_combo.addItem(f"{excel_col_name(idx)}: {col.name}", col.col_id)
         if self._preselect_only_initial and self._columns:
@@ -131,18 +132,19 @@ class MojibakeRepairDialog(QDialog):
         top_row.addWidget(col_group, 1)
 
         # Right: target charset preset + manual encoding selection
-        cfg_group = QGroupBox("Zielzeichensatz && Rückumwandlung", self)
+        cfg_group = QGroupBox(t("dialogs.mojibake.group_config"), self)
         cfg_form = QFormLayout(cfg_group)
 
+        preset_labels = get_charset_preset_labels()
         self.preset_combo = QComboBox(self)
         for key in ("de", "fr", "es"):
-            self.preset_combo.addItem(CHARSET_PRESET_LABELS[key], key)
-        self.preset_combo.addItem("Benutzerdefiniert", "custom")
-        cfg_form.addRow("Erwartete Sprache:", self.preset_combo)
+            self.preset_combo.addItem(preset_labels[key], key)
+        self.preset_combo.addItem(t("dialogs.mojibake.preset_custom"), "custom")
+        cfg_form.addRow(t("dialogs.mojibake.expected_language"), self.preset_combo)
 
         self.target_chars_edit = QLineEdit(CHARSET_PRESETS["de"], self)
-        self.target_chars_edit.setPlaceholderText("z. B. äöüßÄÖÜ€")
-        cfg_form.addRow("Ziel-Sonderzeichen:", self.target_chars_edit)
+        self.target_chars_edit.setPlaceholderText(t("dialogs.mojibake.target_chars_placeholder"))
+        cfg_form.addRow(t("dialogs.mojibake.target_chars"), self.target_chars_edit)
 
         self.encode_as_combo = QComboBox(self)
         self.decode_as_combo = QComboBox(self)
@@ -151,20 +153,20 @@ class MojibakeRepairDialog(QDialog):
             self.decode_as_combo.addItem(enc, enc)
         self.encode_as_combo.setCurrentText("cp1252")
         self.decode_as_combo.setCurrentText("utf-8")
-        cfg_form.addRow("Fälschlich gelesen als:", self.encode_as_combo)
-        cfg_form.addRow("Eigentliches Encoding:", self.decode_as_combo)
+        cfg_form.addRow(t("dialogs.mojibake.encode_as"), self.encode_as_combo)
+        cfg_form.addRow(t("dialogs.mojibake.decode_as"), self.decode_as_combo)
 
         self.passes_spin = QSpinBox(self)
         self.passes_spin.setRange(1, 3)
         self.passes_spin.setValue(1)
-        self.passes_spin.setToolTip("2 = Doppel-Mojibake (z. B. fÃƒÂ¼r → für)")
-        cfg_form.addRow("Durchgänge:", self.passes_spin)
+        self.passes_spin.setToolTip(t("dialogs.mojibake.passes_tooltip"))
+        cfg_form.addRow(t("dialogs.mojibake.passes"), self.passes_spin)
 
         top_row.addWidget(cfg_group, 1)
         root.addLayout(top_row)
 
         # --- Middle: Detected hypotheses ---
-        cand_group = QGroupBox("Erkannte Kodierungs-Hypothesen (klicken zum Übernehmen)", self)
+        cand_group = QGroupBox(t("dialogs.mojibake.group_candidates"), self)
         cand_layout = QVBoxLayout(cand_group)
         self.status_label = QLabel("", self)
         cand_layout.addWidget(self.status_label)
@@ -174,10 +176,12 @@ class MojibakeRepairDialog(QDialog):
         root.addWidget(cand_group)
 
         # --- Preview Table ---
-        preview_group = QGroupBox("Live-Vorschau (Original → Repariert)", self)
+        preview_group = QGroupBox(t("dialogs.mojibake.group_preview"), self)
         preview_layout = QVBoxLayout(preview_group)
         self.preview_table = QTableWidget(0, 2, self)
-        self.preview_table.setHorizontalHeaderLabels(["Original", "Repariert"])
+        self.preview_table.setHorizontalHeaderLabels(
+            [t("common.original"), t("dialogs.mojibake.col_repaired")]
+        )
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -189,11 +193,9 @@ class MojibakeRepairDialog(QDialog):
 
         # --- Options checkboxes ---
         opt_row = QHBoxLayout()
-        self.only_suspicious_check = QCheckBox(
-            "Nur verdächtige Zellen umwandeln (Misch-Daten schützen)", self
-        )
+        self.only_suspicious_check = QCheckBox(t("dialogs.mojibake.only_suspicious"), self)
         self.only_suspicious_check.setChecked(True)
-        self.new_column_check = QCheckBox("In neuer Spalte speichern", self)
+        self.new_column_check = QCheckBox(t("dialogs.mojibake.new_column"), self)
         self.new_column_check.setChecked(False)
         opt_row.addWidget(self.only_suspicious_check)
         opt_row.addStretch(1)
@@ -208,10 +210,10 @@ class MojibakeRepairDialog(QDialog):
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self._ok_btn = ok_btn
         if ok_btn is not None:
-            ok_btn.setText("Reparieren")
+            ok_btn.setText(t("dialogs.mojibake.repair_btn"))
         cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         if cancel_btn is not None:
-            cancel_btn.setText("Abbrechen")
+            cancel_btn.setText(t("common.cancel"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -267,7 +269,7 @@ class MojibakeRepairDialog(QDialog):
             self._samples = []
             self._reanalyze_samples()
             return
-        self.status_label.setText("Analysiere Stichprobe im Hintergrund...")
+        self.status_label.setText(t("dialogs.mojibake.analyzing"))
         self.candidate_list.clear()
         self.preview_table.setRowCount(0)
 
@@ -293,7 +295,7 @@ class MojibakeRepairDialog(QDialog):
             _cleanup()
             if gen != self._sample_generation:
                 return
-            self.status_label.setText(f"Fehler bei Analyse: {err}")
+            self.status_label.setText(t("dialogs.mojibake.analyze_error", error=err))
 
         worker.signals.finished.connect(_on_loaded, Qt.ConnectionType.QueuedConnection)
         worker.signals.cancelled.connect(_cleanup, Qt.ConnectionType.QueuedConnection)
@@ -333,23 +335,25 @@ class MojibakeRepairDialog(QDialog):
         try:
             self.candidate_list.clear()
             if not self._samples:
-                self.status_label.setText(
-                    "Keine Nicht-ASCII-Zeichen in der Stichprobe gefunden."
-                )
+                self.status_label.setText(t("dialogs.mojibake.no_non_ascii"))
             elif not self._candidates:
                 self.status_label.setText(
-                    f"{len(self._samples)} Nicht-ASCII-Beispiele geprüft — "
-                    "kein Mojibake erkannt (manuelle Auswahl weiterhin möglich)."
+                    t("dialogs.mojibake.none_detected", count=len(self._samples))
                 )
             else:
                 self.status_label.setText(
-                    f"{len(self._samples)} Nicht-ASCII-Beispiele geprüft — "
-                    f"{len(self._candidates)} Reparatur-Vorschläge gefunden:"
+                    t(
+                        "dialogs.mojibake.candidates_found",
+                        samples=len(self._samples),
+                        candidates=len(self._candidates),
+                    )
                 )
                 for cand in self._candidates:
-                    text = (
-                        f"{cand.label}  "
-                        f"[{len(cand.sample_pairs)} Beispiele, Score: {cand.score:.1f}]"
+                    text = t(
+                        "dialogs.mojibake.candidate_item",
+                        label=cand.label,
+                        pairs=len(cand.sample_pairs),
+                        score=cand.score,
                     )
                     self.candidate_list.addItem(text)
                 # Auto-select top candidate
