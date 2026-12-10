@@ -320,4 +320,84 @@ def test_main_window_end_to_end_load_mojibake_export_title_and_undo(
         assert "129,90 €" in exported_text
     finally:
         win.close()
+
+
+def test_open_file_dialog_remembers_last_opened_directory_in_instance(
+    qtbot, monkeypatch, tmp_path: Path
+) -> None:
+    """Open file dialog remembers the last opened file's folder across new/export/working_copy."""
+    from PySide6.QtWidgets import QFileDialog
+
+    dir_a = tmp_path / "folder_a"
+    dir_b = tmp_path / "folder_b"
+    dir_c = tmp_path / "folder_c"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir()
+
+    file_a = dir_a / "first.csv"
+    file_a.write_text("a;b\n1;2\n", encoding="utf-8")
+    file_c = dir_c / "second.csv"
+    file_c.write_text("a;b\n3;4\n", encoding="utf-8")
+    exported_b = dir_b / "exported.csv"
+
+    seen_dirs: list[str] = []
+
+    def _fake_get_open_file_name(_parent, _title, directory, _filter):
+        seen_dirs.append(directory)
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", _fake_get_open_file_name)
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    try:
+        # 1. Before opening anything -> Path.home()
+        win.open_file_dialog()
+        assert seen_dirs[-1] == str(Path.home())
+
+        # 2. Open file in folder_a (even as working_copy where _current_file becomes None)
+        win.load_csv_config(
+            CsvImportConfig(path=file_a, delimiter=";"),
+            open_mode="working_copy",
+        )
+        qtbot.waitUntil(
+            lambda: win._model.snapshot is not None and win._last_open_dir == dir_a.resolve(),
+            timeout=10_000,
+        )
+        win.open_file_dialog()
+        assert seen_dirs[-1] == str(dir_a.resolve())
+
+        # 3. Export into folder_b -> Open dialog still starts in last OPENED folder (folder_a)
+        win.export_csv_config(
+            CsvExportConfig(path=exported_b, delimiter=";", encoding="utf-8"),
+            only_visible=False,
+        )
+        qtbot.waitUntil(lambda: win._current_file == exported_b, timeout=10_000)
+        win.open_file_dialog()
+        assert seen_dirs[-1] == str(dir_a.resolve())
+
+        # 4. Create new blank CSV -> Open dialog still starts in folder_a
+        assert win.new_document(columns=["x"], initial_rows=0) is True
+        win.open_file_dialog()
+        assert seen_dirs[-1] == str(dir_a.resolve())
+
+        # 5. Open another file in folder_c -> updates remembered open folder to folder_c
+        win.load_csv_config(CsvImportConfig(path=file_c, delimiter=";"))
+        qtbot.waitUntil(
+            lambda: win._last_open_dir == dir_c.resolve() and win._current_file == file_c,
+            timeout=10_000,
+        )
+        win.open_file_dialog()
+        assert seen_dirs[-1] == str(dir_c.resolve())
+
+        # 6. Fresh window instance does not inherit the previous instance's folder
+        win2 = MainWindow()
+        qtbot.addWidget(win2)
+        try:
+            win2.open_file_dialog()
+            assert seen_dirs[-1] == str(Path.home())
+        finally:
+            win2.close()
+    finally:
+        win.close()
         QThreadPool.globalInstance().waitForDone(3000)

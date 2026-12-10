@@ -352,6 +352,7 @@ class MainWindow(QMainWindow):
         self._config_path: Path | None = config_path
         self._user_config: UserConfig = UserConfig()
         self._current_file: Path | None = None
+        self._last_open_dir: Path | None = None
         self._clean_snapshot: TableSnapshot | None = None
         self._active_export_template: CsvExportConfig | None = None
         self._lock_manager = DocumentLockManager()
@@ -1320,11 +1321,19 @@ class MainWindow(QMainWindow):
         self._create_new_document_without_prompt(columns=columns, initial_rows=initial_rows)
         return True
 
+    def _get_open_start_dir(self) -> str:
+        """Return the initial directory for the Open dialog within this app instance."""
+        if self._last_open_dir is not None and self._last_open_dir.is_dir():
+            return str(self._last_open_dir)
+        if self._current_file is not None and self._current_file.parent.is_dir():
+            return str(self._current_file.parent)
+        return str(Path.home())
+
     def open_file_dialog(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(
             self,
             t("dialogs.open_file.title"),
-            str(self._current_file.parent) if self._current_file else str(Path.home()),
+            self._get_open_start_dir(),
             t("common.file_filters.csv_open"),
         )
         if filename:
@@ -1503,6 +1512,7 @@ class MainWindow(QMainWindow):
 
         def _on_loaded(snapshot: TableSnapshot) -> None:
             self._doc_open_mode = resolved_mode
+            self._last_open_dir = file_path.resolve().parent
             if resolved_mode == "working_copy":
                 self._current_file = None
                 self._working_copy_source_name = file_path.name
@@ -2605,7 +2615,7 @@ class MainWindow(QMainWindow):
         in_name, _ = QFileDialog.getOpenFileName(
             self,
             t("dialogs.run_template.pick_input", name=recipe.name),
-            str(self._current_file.parent) if self._current_file else str(Path.home()),
+            self._get_open_start_dir(),
             t("common.file_filters.csv_open_star"),
         )
         if not in_name:
