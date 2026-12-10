@@ -1,30 +1,25 @@
-# High-Performance CSV Editor (1M–10M+ Zeilen)
+# PolarsGrid — High-Performance CSV Editor
 
-Ein schneller Desktop-CSV-Editor (Python + PySide6 + Polars + PyArrow) nach dem Vorbild von LibreOffice Calc — entwickelt für sehr große CSV-Dateien (**1M bis 10M+ Zeilen, bis 5 GB**) auf Arbeitsplatzrechnern mit **8 GB RAM** unter **Windows und Linux**.
+A fast desktop CSV editor (**Python + PySide6 + Polars + PyArrow**) inspired by LibreOffice Calc, built for large files (**1M–10M+ rows, up to 5 GB**) on **Windows and Linux**.
 
-## Kernfunktionen
+## Key Features
 
-- **Hybride Dual-Target-Engine (8-GB-Laptop & Amazon WorkSpaces):**
-  - **Eco-Modus (`< 750 MB` RSS):** Streamt bis zu 5 GB große CSV-Dateien in `65.536`-Zeilen-Blöcken mit schneller LZ4-Kompression auf Disk (O(1)-Scrollen bis Zeile 10.000.000 mit 60 FPS).
-  - **Auto- & Turbo-Modus (Workstations / VDI / Amazon WorkSpaces):** **RAM-First (Write-Back)** – hält alle Datenblöcke, Zeilenindizes und berechneten Spalten innerhalb des freien RAM-Budgets komplett im Arbeitsspeicher (**0 Bytes Temp-Disk-Write** auf langsamen EBS-/Netzwerklaufwerken) und lagert nur bei Überlauf automatisch LZ4-komprimiert auf Disk aus (**Spill-to-Disk**).
-- **Fehlertoleranter Import-Assistent & Anti-Mojibaker:** Automatische Erkennung & Übersteuerung von Encoding (`UTF-8`, `UTF-8-SIG`, `CP1252`, `UTF-16`, `errors="replace"` → `\ufffd`), Trennzeichen, Quote-Char, gemischten Zeilenenden (`\r\n`, `\n`, `\r`), Jagged Rows, **„Alles als Text laden“** (erhält führende Nullen) sowie nachträgliche Mojibake-Reparatur inkl. Doppel-Mojibake und kaputter BOM-Header.
-- **Sicheres Speichern & Calc/Excel-Zwischenablage:** Atomares Speichern (`Ctrl+S` im gemerkten Original-Dialekt, `Ctrl+Shift+S` Export-Dialog) mit Schutz vor ungespeichertem Datenverlust beim Schließen, RFC-4180-TSV Copy/Paste inkl. mehrzeiliger Zellen, Mehrfach-Löschen (`Entf`), Multi-Fill (`Ctrl+Enter`), Spalten fixieren (Frozen Columns), Zeilen/Spalten einfügen & löschen, O(1)-Undo/Redo.
-- **Autofilter, Multi-Sortierung & Suchen/Ersetzen:** Kaskadierendes Spalten-Autofilter-Popup (Werteliste + Bedingungsfilter/Regex), mehrstufiges Sortieren über Projektions-Pushdown, `Ctrl+F`/`Ctrl+H` inkl. vektorisiertem „Alle ersetzen“, Live-Auswahlstatistik in der Statusleiste.
-- **Massen-Operationen & Headless-Automatisierung:** Gefilterte Zeilen löschen / nur gefilterte behalten (reine `UInt32`-RowIndex-Operation in < 1 s), jede n-te Zeile löschen, Duplikate entfernen, Text-Bereinigung (Trim/GROSS/klein/Titel), Text in Spalten sowie automatischer Rezept-Recorder (`.csvrecipe.json` + Headless-CLI `csv-editor run`).
-- **Duale Formel- & Python-/Polars-Engine:** Calc-Formelleiste (`=WENN(B1>100; RUNDEN(B1*1.19; 2); 0)`, `=SUMME(B1:B1000)`), Calc-Ausfüllkästchen (Ziehen & Doppelklick, vektorisiert in Polars) sowie `Ctrl+E` für Polars- und Python-Spaltenberechnungen mit 20-Zeilen-Live-Vorschau.
+- **Adaptive Memory Engine (Eco / Auto / Turbo):** Processes data in fixed `65,536`-row Arrow batches with O(1) 60 FPS scrolling. Uses RAM-first caching within the configured budget and automatically spills to LZ4-compressed temporary Arrow IPC files when needed (Eco mode stays `< 750 MB` RSS).
+- **Fault-Tolerant Import, Export & Mojibake Repair:** Auto-detects encoding (`UTF-8`, `UTF-8-SIG`, `CP1252`, `UTF-16`, fault-tolerant `errors="replace"`), delimiter, quote char, mixed line endings, and jagged rows. Supports per-column type overrides, whitespace trimming, leading-zero preservation, mojibake repair, atomic saving (`Ctrl+S` / `Ctrl+Shift+S`), and new CSV creation (`Ctrl+N`).
+- **Spreadsheet Editing & Formulas:** Phantom grid expansion, RFC-4180 TSV clipboard (including multi-line cells), multi-cell fill, drag/double-click autofill series, frozen columns, number/date formatting, O(1) Undo/Redo, Calc-style formula bar, and Polars/Python calculated columns (`Ctrl+E`).
+- **Filtering, Sorting, Search & Bulk Ops:** Cascading column autofilter with regex (native Polars/Rust regex with automatic Python `re` fallback for lookarounds/backreferences), multi-column sorting, non-modal Find & Replace (`Ctrl+F` / `Ctrl+H`, whole table or selection only), deduplication, text transforms, text-to-columns, and live selection stats.
+- **Automation, Settings & Localization:** 1-click recipe recorder (`.csvrecipe.json`) with headless CLI (`csv-editor run`), persistent user defaults, and switchable **German / English** UI via extensible `locales/*.json` files.
 
-## Installation & Start
+## Quick Start
 
 ```bash
-# Mit uv (empfohlen)
+# With uv (recommended)
 uv sync --extra dev
 uv run csv-editor
-
-# Optional direkt mit Datei starten (oder CSV per Drag & Drop ins Fenster ziehen)
-uv run csv-editor pfad/zur/datei.csv
+uv run csv-editor path/to/file.csv   # optional direct open (or drag & drop)
 ```
 
-Alternativ mit klassischem `pip`:
+Or with `pip`:
 
 ```bash
 python -m venv .venv
@@ -33,53 +28,38 @@ pip install -e ".[dev]"
 csv-editor
 ```
 
-## Wichtige Tastaturkürzel
+## Key Shortcuts
 
-| Kürzel | Aktion |
+| Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+O` | CSV öffnen (Import-Assistent) |
-| `Ctrl+S` / `Ctrl+Shift+S` | Direkt speichern (im Original-Dialekt) / Exportieren & Speichern unter… |
-| `Ctrl+Z` / `Ctrl+Y` | Rückgängig / Wiederholen |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | RFC-4180 TSV Kopieren / Ausschneiden / Einfügen |
-| `F2` / Doppelklick / Tippen | Zelle bearbeiten |
-| `Ctrl+Enter` (im Editor) | Wert in alle selektierten Zellen schreiben |
-| `Alt+Enter` (im Editor) | Zeilenumbruch innerhalb einer Zelle einfügen |
-| `Entf` / `Backspace` | Gesamte Selektion leeren |
-| `Ctrl+-` / `Ctrl++` | Ausgewählte Zeilen löschen / Zeile(n) oberhalb einfügen |
-| `Ctrl+D` / `Ctrl+R` | Nach unten / Nach rechts ausfüllen (Fill Down / Fill Right) |
-| `Alt+Pfeil runter` | AutoFilter-Dialog für die aktuelle Spalte öffnen |
-| `Ctrl+G` | Gehe zu Zeile / Zelle… (z. B. `500000` oder `C500`) |
-| `Ctrl+F` / `Ctrl+H` | Suchen / Ersetzen (nicht-modal) |
-| `Ctrl+E` | Berechnete Spalte & Python-/Polars-Transformation |
-| `Ctrl+A` / `Ctrl+Shift+Space` | Gesamte Tabelle markieren |
-| `Ctrl+Space` / `Shift+Space` | Ganze Spalte / Ganze Zeile markieren |
-| `Ctrl+Pfeiltasten` | Wie in LibreOffice Calc zum Blockende / nächsten befüllten Wert springen |
-| `Ctrl+Shift+Pfeiltasten` | Wie in LibreOffice Calc bis zum Blockende / nächsten befüllten Wert markieren |
-| `Home` / `End` / `Ctrl+Home` / `Ctrl+End` | Zeilenanfang / Zeilenende / Tabellenanfang / Tabellenende (mit `Shift` zum Markieren) |
+| `Ctrl+N` / `Ctrl+O` | New CSV / Open CSV (Import Wizard) |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save (original dialect) / Export & Save As… |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | RFC-4180 TSV Copy / Cut / Paste |
+| `F2` / `Ctrl+Enter` / `Alt+Enter` | Edit cell / Fill selection / Insert newline in cell |
+| `Del` / `Ctrl+-` / `Ctrl++` | Clear selection / Delete rows / Insert rows |
+| `Ctrl+D` / `Ctrl+R` | Fill Down / Fill Right |
+| `Alt+Down` | Open column AutoFilter dialog |
+| `Ctrl+F` / `Ctrl+H` | Find / Replace (table or selection) |
+| `Ctrl+G` / `Ctrl+E` | Go to Row/Cell / Calculated Column (Polars & Python) |
+| `Ctrl+Arrows` / `Home` / `End` | Jump to block or table bounds (add `Shift` to extend selection) |
 
-## Tests & 5M-Zeilen-Härtetest
+## Testing & Linting
 
 ```bash
-# Vollständige Test-Suite (inkl. 1M-Zeilen-RAM-Check < 750 MB)
 uv run pytest
-
-# 5M-Zeilen-Stresstest (~1,5–2 GB Torture-CSV)
 TORTURE_ROWS=5000000 uv run pytest tests/test_memory_and_scale.py -v
-
-# Linting
-uv run ruff check src tests
+uv run ruff check .
 ```
 
-## Standalone-Build mit PyInstaller
-
-**Windows (`.exe`):**
+## Standalone Build (PyInstaller)
 
 ```powershell
-uv run pyinstaller --noconfirm --windowed --name csv-editor --collect-all polars --collect-all pyarrow src/csv_editor/main.py
+# Windows
+uv run pyinstaller --noconfirm --windowed --name csv-editor --collect-all polars --collect-all pyarrow --add-data "src/csv_editor/locales;csv_editor/locales" src/csv_editor/main.py
 ```
 
-**Linux:**
-
 ```bash
-uv run pyinstaller --noconfirm --windowed --name csv-editor --collect-all polars --collect-all pyarrow src/csv_editor/main.py
+# Linux
+uv run pyinstaller --noconfirm --windowed --name csv-editor --collect-all polars --collect-all pyarrow --add-data "src/csv_editor/locales:csv_editor/locales" src/csv_editor/main.py
 ```
